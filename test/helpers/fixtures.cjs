@@ -383,6 +383,18 @@ function ioda() {
   ] });
 }
 
+/** IODA outage events (format=ioda): one ongoing country, a finished region, a network. */
+function iodaEvents() {
+  const now = Math.floor(Date.now() / 1000);
+  return json({ data: [
+    { location: 'region/1234', location_name: 'Tehran <b>', start: now - 20 * 3600, duration: 2 * 3600, score: 50000 },
+    { location: 'country/US', location_name: 'United States', start: now - 3600, duration: 3600, score: 900 },
+    { location: 'asn/64500', location_name: 'Example Net', start: now - 6 * 3600, duration: 1800, score: 12000 },
+    { location: 'asn/64500', location_name: 'Example Net', start: now - 6 * 3600, duration: 1800, score: 12000 },
+    { location: 'nonsense' },
+  ] });
+}
+
 function eia() {
   return json({ response: { data: [
     { respondent: 'ERCO', 'respondent-name': 'ERCOT', value: 45000, period: '2026-10-21T10', 'value-units': 'megawatthours' },
@@ -489,6 +501,26 @@ function youtubeLiveSearch({ params }) {
   }
   // A place-name search ("Testville live cam|…").
   return json({ items: ['YVXZk3-kzcI', 'yttalkshow3', 'ytnamedcam5', 'ytaquarium7', 'ytspring008', 'ytsquare009'].map((videoId) => ({ id: { videoId } })) });
+}
+
+/**
+ * A channel's public /live page. Sky News (UCoMdktPbSTixAyNGwb-UYkQ) is off
+ * air: YouTube answers with the channel's own page. The ncsu channel is
+ * between streams: its last one, no longer live. Every other channel is live.
+ */
+const YT_OFF_AIR = 'UCoMdktPbSTixAyNGwb-UYkQ';
+function youtubeLivePage({ url }) {
+  const ch = url.pathname.split('/')[2];
+  if (ch === YT_OFF_AIR) {
+    return text(`<html><head><link rel="canonical" href="https://www.youtube.com/channel/${ch}"></head></html>`,
+      { headers: { 'content-type': 'text/html' } });
+  }
+  const id = ch === YT_CH['@ncsu-sat'] ? 'pastStream1' : `L${ch.slice(2, 12)}`;
+  const live = ch === YT_CH['@ncsu-sat'] ? 'false' : 'true';
+  return text(`<html><head><meta name="title" content="LIVE: Hearing &amp; briefing">`
+    + `<link rel="canonical" href="https://www.youtube.com/watch?v=${id}"></head>`
+    + `<body><script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"${id}","isLiveContent":true,"isLive":${live}}};</script></body></html>`,
+    { headers: { 'content-type': 'text/html' } });
 }
 
 function youtubeChannels({ params }) {
@@ -975,6 +1007,107 @@ function driveBc() {
   ]);
 }
 
+// Credited camera publishers. USGS and PhenoCam each have one camera at
+// HOME, so they answer for the default view; the rest are far from it.
+function usgsNims({ params }) {
+  if (params.get('enabled') !== 'true') return json([]);
+  const now = Date.now();
+  return json([
+    { camId: 'TX_Test_Creek', camName: 'Test Creek at Testville', lat: String(HOME.lat + 0.01), lng: String(HOME.lon + 0.01),
+      stateAbrv: 'TX', newestImageDT: new Date(now - 3600e3).toISOString(),
+      smallDir: 'https://usgs-nims-images.s3.amazonaws.com/720/TX_Test_Creek/' },
+    { camId: 'TX_Hidden', camName: 'Hidden', lat: String(HOME.lat), lng: String(HOME.lon), hideCam: true,
+      newestImageDT: new Date(now).toISOString(), smallDir: 'https://usgs-nims-images.s3.amazonaws.com/720/TX_Hidden/' },
+    { camId: 'TX_Old', camName: 'Retired', lat: String(HOME.lat), lng: String(HOME.lon),
+      newestImageDT: new Date(now - 90 * 86400e3).toISOString(), smallDir: 'https://usgs-nims-images.s3.amazonaws.com/720/TX_Old/' },
+    { camId: 'TX_Http', camName: 'Plain http', lat: String(HOME.lat), lng: String(HOME.lon),
+      newestImageDT: new Date(now).toISOString(), smallDir: 'http://example.com/720/TX_Http/' },
+  ]);
+}
+
+function phenocam() {
+  const day = (d) => new Date(Date.now() - d * 86400e3).toISOString().slice(0, 10);
+  return json({ count: 3, next: null, results: [
+    { Sitename: 'testprairie', Lat: HOME.lat - 0.01, Lon: HOME.lon - 0.01, active: true, date_last: day(1),
+      sitemetadata: { site_description: 'Test Prairie grassland', camera_orientation: 'N' } },
+    { Sitename: 'oldsite', Lat: HOME.lat, Lon: HOME.lon, active: true, date_last: day(40), sitemetadata: {} },
+    { Sitename: 'offsite', Lat: HOME.lat, Lon: HOME.lon, active: false, date_last: day(0), sitemetadata: {} },
+  ] });
+}
+
+function vegvesenWfs({ params }) {
+  if (params.get('typeNames') !== 'datex_3_1:CctvSimple') return json({ type: 'FeatureCollection', features: [] });
+  const f = (id, lon, lat, availability, image = `https://kamera.atlas.vegvesen.no/api/images/${id}`) => ({
+    type: 'Feature', geometry: { type: 'Point', coordinates: [lon, lat] },
+    properties: { cameraId: id, description: `Cam ${id}`, roadNumber: 'E6', orientationDescription: 'Oslo',
+      stillImageUrl: image, 'status.stillImageAvailability': availability, lastUpdateTime: '2026-12-04T04:03:19+0100' } });
+  return json({ type: 'FeatureCollection', features: [
+    f('3000063_1', 10.75, 59.91, 'videoOrImagesAvailable'),
+    f('3000064_1', 10.76, 59.92, 'videoOrImagesUnavailableDueToCameraFault'),
+    f('bad_1', 10.77, 59.93, 'videoOrImagesAvailable', 'javascript:alert(1)'),
+  ] });
+}
+
+function riverPrefs() { return json({ prefs: [{ prefCd: 7 }] }); }
+function riverTowns() { return json({ towns: [{ twnCd: 701, twnNm: '福島市' }] }); }
+function riverArea() {
+  const row = (scamId, ofcCd, ownCd, ownName, pic) => ({ scamId, lat: 37.86, lon: 140.58, name: '徳江大橋下流', rvrNm: '阿武隈川',
+    ofcCd, ownCd, ownName, currProvUrl: pic || `https://cam.river.go.jp/cam/now/cctv_${scamId}.jpg` });
+  return json({ prefTwn: [{ twnCd: 701, cctv: [row(221063007, 82, 21063, '福島河川国道事務所')],
+    scam: [row(100000001, 82, 1793, '福島県'), row(100000002, 82, 21063, 'x', 'https://evil.example/x.jpg')] }] });
+}
+
+function jmaCams() {
+  return json({ type: 'FeatureCollection', features: [
+    { type: 'Feature', geometry: { type: 'Point', coordinates: [138.73, 35.36] }, properties: { code: '31401', name: '富士山 御殿場' } },
+    { type: 'Feature', geometry: { type: 'Point', coordinates: [138.7, 35.3] }, properties: { code: 'bad', name: 'x' } },
+  ] });
+}
+const JMA_PAGE = Buffer.from(`<img src='../camera/314_123/20261204105801.jpg' name='myImg'>
+  <a href='../camera/314_123/20261204115601.jpg'></a><a href='../camera/314_123/20261204110001.jpg'></a>`, 'latin1');
+
+function sctWfs() {
+  const f = (id, font, url) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [2.18, 41.46] },
+    properties: { id_camera: id, codi_carretera: 'C-58', nom_municipi: 'Nus Trinitat', pk: 0.5, url, font } });
+  return json({ type: 'FeatureCollection', features: [
+    f(5806, 'SCT', '../mct2bo/RenderService?sctidcam=nc87.gif'),
+    f(9001, 'Ajuntament de Barcelona', 'https://www.bcn.cat/transit/cameres/c1.jpg'),
+  ] });
+}
+
+function tenerifeCams() {
+  const body = JSON.stringify([
+    { id: '131', title: 'TV 13.1 Vía Ronda', realLat: 28.4745, realLon: -16.3106, enabled: true,
+      paramsHtml: '<div><img id="img_131" src="data/camara-2701002-131.jpg?time=1"></div>' },
+    { id: '999', title: 'Off', realLat: 28.47, realLon: -16.31, enabled: false, paramsHtml: 'data/camara-1-2.jpg' },
+  ]);
+  return { __response: true, status: 200, body: Buffer.from(body, 'latin1'), headers: { 'content-type': 'application/json;charset=ISO-8859-1' } };
+}
+
+function vitoriaCams() {
+  return json({ type: 'FeatureCollection', features: [
+    { type: 'Feature', id: 'CM06_ROI_4', geometry: { type: 'Point', coordinates: [-2.67493, 42.8616] },
+      properties: { nombre: 'Aguirrelanda-Portal de Arriaga#Agirrelanda - Arriagako Atea', commStatusCode: 'Conectado',
+        imagen: 'https://www.vitoria-gasteiz.org/c11-01w/cameras?action=get&id=CM06_ROI_4' } },
+    { type: 'Feature', id: 'X1', geometry: { type: 'Point', coordinates: [-2.67, 42.86] },
+      properties: { nombre: 'Elsewhere', imagen: 'https://elsewhere.example/x.jpg' } },
+  ] });
+}
+
+function wraCams() {
+  return json([
+    { cameraid: 'C001', cameraname: 'Cam 1', videosurveillancestationname: '中正橋', imageurl: 'https://fmg.wra.gov.tw/c001.jpg',
+      latitude_4326: '25.01', longitude_4326: '121.50', status: '正常', basinname: '淡水河' },
+    { cameraid: 'C002', cameraname: 'Cam 2', imageurl: 'http://fmg.wra.gov.tw:8080/c002.jpg', latitude_4326: '25.02', longitude_4326: '121.51' },
+  ]);
+}
+
+function loireAtlRecords() {
+  const file = (filename, id) => ({ file: { filename, id,
+    url: `https://data.loire-atlantique.fr/api/explore/v2.1/catalog/datasets/224400028_webcams-du-pont-de-saint-nazaire-et-des-bacs-de-loire-rt/files/${id}` } });
+  return json({ total_count: 2, results: [file('psn.jpg', 'f3bb97'), file('indre1.jpg', 'caf8c8')] });
+}
+
 // The OSIRIS catalogue as the server sees it, with one region whose adapter
 // reads from a mock host, so the suite never reaches a real agency.
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0xff, 0xd9]);
@@ -1075,6 +1208,110 @@ function stac() {
       assets: { visual_jp2: { href: 'https://sentinel-cogs.example/S2B_TEST_2/TCI.jp2' } } },
     { id: 'S2A_TEST_3', properties: { datetime: '2026-10-08T17:00:00Z', 'eo:cloud_cover': 1 }, assets: {} },
   ] });
+}
+
+/* ------------------------------------------------------------------ */
+/* Intel panel: status pages, trends and headlines                     */
+/* ------------------------------------------------------------------ */
+
+const hoursAgo = (h) => new Date(Date.now() - h * 3600e3).toISOString();
+const secsAgo = (h) => String(Math.floor(Date.now() / 1000 - h * 3600));
+
+/**
+ * Every Statuspage site answers the same shape. GitHub has an outage; Box's
+ * only incident was opened 200 days ago and never closed.
+ */
+function statuspage({ url }) {
+  const page = { id: url.hostname, name: url.hostname, url: `https://${url.hostname}` };
+  if (url.hostname === 'status.box.com') {
+    return json({ page, status: { indicator: 'minor', description: 'Minor Service Outage' },
+      components: [{ id: 'c1', name: 'API', status: 'operational', group: false }],
+      incidents: [{ id: 'old', name: 'Forgotten incident', status: 'monitoring', impact: 'minor', created_at: hoursAgo(200 * 24) }],
+      scheduled_maintenances: [] });
+  }
+  if (url.hostname === 'status.cpanel.net') {
+    // Only the web store is down, which the panel leaves out.
+    const store = { id: 'cs', name: 'store.cpanel.net', status: 'major_outage', group: false };
+    return json({ page, status: { indicator: 'major', description: 'Partial System Outage' },
+      components: [{ id: 'c1', name: 'Licensing', status: 'operational', group: false }, store],
+      incidents: [
+        { id: 'st1', name: 'Store checkout errors', status: 'investigating', impact: 'major', created_at: hoursAgo(2), components: [store] },
+        { id: 'st2', name: 'store.cpanel.net unavailable', status: 'identified', impact: 'major', created_at: hoursAgo(1) },
+      ],
+      scheduled_maintenances: [] });
+  }
+  if (url.hostname !== 'www.githubstatus.com') {
+    return json({ page, status: { indicator: 'none', description: 'All Systems Operational' },
+      components: [{ id: 'c1', name: 'API', status: 'operational', group: false }], incidents: [], scheduled_maintenances: [] });
+  }
+  return json({
+    page, status: { indicator: 'major', description: 'Partial System Outage' },
+    components: [
+      { id: 'c1', name: 'Git Operations', status: 'major_outage', group: false },
+      { id: 'c2', name: 'Group', status: 'partial_outage', group: true },
+      { id: 'c3', name: 'Pages', status: 'operational', group: false },
+    ],
+    incidents: [
+      { id: 'i1', name: 'Git pushes <failing>', status: 'investigating', impact: 'major', created_at: hoursAgo(12),
+        updated_at: hoursAgo(11), shortlink: 'https://stspg.io/abc',
+        incident_updates: [{ body: 'We are investigating.' }] },
+      { id: 'i2', name: 'Old thing', status: 'resolved', impact: 'minor', shortlink: 'javascript:alert(1)' },
+    ],
+    scheduled_maintenances: [{ id: 'm1', name: 'DB upgrade', status: 'in_progress', shortlink: 'https://stspg.io/m' }],
+  });
+}
+
+/** AWS serves its current events as UTF-16LE with a byte-order mark. */
+function awsEvents() {
+  const body = JSON.stringify([{
+    date: secsAgo(3), region_name: 'N. Virginia', status: '3', service_name: 'Amazon EC2', summary: 'Increased errors',
+    event_log: [{ summary: 'Increased API error rates', message: 'We are investigating.', status: 1, timestamp: Number(secsAgo(2)) }],
+  }, {
+    // Left open by AWS for most of a year.
+    date: secsAgo(280 * 24), region_name: 'UAE', status: '3', service_name: 'Multiple services', summary: 'Region availability',
+    event_log: [{ summary: 'Power issues', message: 'Old.', status: 1, timestamp: Number(secsAgo(270 * 24)) }],
+  }]);
+  return { __response: true, status: 200, headers: { 'content-type': 'application/json' },
+    body: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(body, 'utf16le')]) };
+}
+
+function gcpIncidents() {
+  return json([
+    { id: 'g1', external_desc: 'Cloud SQL latency', begin: hoursAgo(13), modified: hoursAgo(12),
+      severity: 'medium', status_impact: 'SERVICE_DISRUPTION', uri: 'incidents/g1', affected_products: [{ title: 'Cloud SQL' }],
+      most_recent_update: { text: 'Mitigation in progress.' } },
+    { id: 'g0', external_desc: 'Over', begin: '2026-11-01T00:00:00+00:00', end: '2026-11-01T02:00:00+00:00', severity: 'high' },
+  ]);
+}
+
+const rss = (items, ns = '') => `<?xml version="1.0"?><rss version="2.0"${ns}><channel><title>Feed</title>${items}</channel></rss>`;
+
+function googleTrendsRss() {
+  return text(rss(`
+    <item><title>big storm</title><ht:approx_traffic>50,000+</ht:approx_traffic><pubDate>Tue, 8 Dec 2026 13:50:00 -0800</pubDate>
+      <ht:news_item><ht:news_item_title>Storm &amp; floods</ht:news_item_title><ht:news_item_url>https://news.example/storm</ht:news_item_url><ht:news_item_source>Example News</ht:news_item_source></ht:news_item>
+      <ht:news_item><ht:news_item_title>Bad link</ht:news_item_title><ht:news_item_url>javascript:alert(1)</ht:news_item_url></ht:news_item>
+    </item>
+    <item><title>election</title><ht:approx_traffic>2000+</ht:approx_traffic></item>`,
+  ' xmlns:ht="https://trends.google.com/trending/rss"'));
+}
+
+function googleNewsRss() {
+  return text(rss(`
+    <item><title>Summit ends without deal - Example Times</title><link>https://news.google.com/rss/articles/abc</link>
+      <pubDate>Tue, 08 Dec 2026 20:16:19 GMT</pubDate><source url="https://times.example">Example Times</source></item>
+    <item><title>Quake hits coast - Wire</title><link>https://news.google.com/rss/articles/def</link>
+      <pubDate>Tue, 08 Dec 2026 18:00:00 GMT</pubDate><source url="https://wire.example">Wire</source></item>`));
+}
+
+function bbcRss() {
+  return text(rss(`
+    <item><title><![CDATA[ Quake hits coast ]]></title><link>https://www.bbc.co.uk/news/world-1</link><pubDate>Tue, 08 Dec 2026 21:00:00 GMT</pubDate></item>
+    <item><title><![CDATA[ Markets <b>rally</b> &#8211; again ]]></title><link>https://www.bbc.co.uk/news/world-2</link><pubDate>Tue, 08 Dec 2026 19:00:00 GMT</pubDate></item>`));
+}
+
+function aljazeeraRss() {
+  return text(rss(`<item><title>Talks resume</title><link>https://www.aljazeera.com/news/1</link><pubDate>Tue, 08 Dec 2026 17:00:00 +0000</pubDate></item>`));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1230,7 +1467,8 @@ function registerDefaults(mock) {
   mock.on(host('feodotracker.abuse.ch'), () => json(FEODO));
   mock.on(host('api.greynoise.io', '/v3/community/'), greyNoise);
 
-  mock.on(host('api.ioda.inetintel.cc.gatech.edu'), ioda);
+  mock.on(host('api.ioda.inetintel.cc.gatech.edu', '/v2/outages/events'), iodaEvents);
+  mock.on(host('api.ioda.inetintel.cc.gatech.edu', '/v2/outages/summary'), ioda);
   mock.on(host('api.eia.gov'), eia);
   mock.on(host('api.cloudflare.com', '/client/v4/radar/'), cloudflare);
   mock.on(host('data.raspberryshake.org'), shake);
@@ -1249,6 +1487,7 @@ function registerDefaults(mock) {
   mock.on(host('openwebcamdb.com', '/api/v1/webcams'), owcdb);
   mock.on(host('services8.arcgis.com'), alertCa);
   mock.on(host('www.googleapis.com', '/youtube/v3/search'), youtubeSearch);
+  mock.on((url) => url.hostname === 'www.youtube.com' && /^\/channel\/UC[\w-]{22}\/live$/.test(url.pathname), youtubeLivePage);
   mock.on(host('www.googleapis.com', '/youtube/v3/videos'), youtubeVideos);
   mock.on(host('www.googleapis.com', '/youtube/v3/channels'), youtubeChannels);
   mock.on(host('cwwp2.dot.ca.gov', '/data/'), caltrans);
@@ -1256,6 +1495,19 @@ function registerDefaults(mock) {
   mock.on(host('tie.digitraffic.fi', '/api/weathercam/v1/stations'), digitraffic);
   mock.on(host('www.drivebc.ca', '/api/webcams/'), driveBc);
   mock.on(host('osiris-fixture.example', '/cameras'), osirisCameras);
+  mock.on(host('api.waterdata.usgs.gov', '/nims/v0/cameras'), usgsNims);
+  mock.on(host('phenocam.nau.edu', '/api/cameras/'), phenocam);
+  mock.on(host('ogckart-sn1.atlas.vegvesen.no', '/wfs'), vegvesenWfs);
+  mock.on(host('www.river.go.jp', '/kawabou/file/files/map/pref/prefarea.json'), riverPrefs);
+  mock.on(host('www.river.go.jp', '/kawabou/file/files/map/twn/twnarea.json'), riverTowns);
+  mock.on(host('www.river.go.jp', '/kawabou/file/files/obslist/twninfo/obs/scam/'), riverArea);
+  mock.on(host('www.data.jma.go.jp', '/vois/data/obs/volcam/param/geojson/camicon.geojson'), jmaCams);
+  mock.on(host('www.data.jma.go.jp', '/vois/data/obs/volcam/volcam.php'), () => JMA_PAGE);
+  mock.on(host('mct.gencat.cat', '/sct-gis/wfs'), sctWfs);
+  mock.on(host('cic.tenerife.es', '/e-Traffic3/DataServer'), tenerifeCams);
+  mock.on(host('www.vitoria-gasteiz.org', '/c11-01w/cameras'), vitoriaCams);
+  mock.on(host('opendata.wra.gov.tw', '/api/v2/'), wraCams);
+  mock.on(host('data.loire-atlantique.fr', '/api/explore/v2.1/catalog/datasets/'), loireAtlRecords);
   mock.on(host('its.txdot.gov', '/its/DistrictIts/GetCctvSnapshotByIcdId'), ({ params }) => (
     params.get('districtCode') === 'AUS' && params.get('icdId') === 'I35 Test'
       ? json({ snippet: JPEG.toString('base64') }) : json({ snippet: '' })));
@@ -1288,6 +1540,19 @@ function registerDefaults(mock) {
   mock.on(host('oauth2.googleapis.com', '/token'), () => json({ access_token: 'ya29.test', expires_in: 3600 }));
   mock.on(host('earthengine.googleapis.com'), () => json({ name: 'projects/test-project/maps/abc123' }));
 
+  mock.on((url) => url.pathname === '/api/v2/summary.json', statuspage);
+  mock.on(host('health.aws.amazon.com', '/public/currentevents'), awsEvents);
+  mock.on(host('status.cloud.google.com', '/incidents.json'), gcpIncidents);
+  mock.on(host('azure.status.microsoft', '/en-us/status/feed/'), () => text(rss('')));
+  mock.on(host('slack-status.com', '/api/v2.0.0/current'), () => json({ status: 'ok', active_incidents: [] }));
+  mock.on(host('trends.google.com', '/trending/rss'), googleTrendsRss);
+  mock.on(host('public.api.bsky.app', '/xrpc/app.bsky.unspecced.getTrendingTopics'), () => json({ topics: [
+    { topic: 'Big storm', displayName: 'Big storm', description: 'People share photos.', link: '/profile/did:plc:x/feed/1' },
+    { topic: 'Odd link', displayName: 'Odd link', link: 'javascript:alert(1)' },
+  ] }));
+  mock.on(host('news.google.com', '/rss'), googleNewsRss);
+  mock.on(host('feeds.bbci.co.uk'), bbcRss);
+  mock.on(host('www.aljazeera.com'), aljazeeraRss);
   mock.on((url) => /^[a-d]\.basemaps\.cartocdn\.com$/.test(url.hostname), () => png());
   return mock;
 }

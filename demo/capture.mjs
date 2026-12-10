@@ -449,12 +449,10 @@ export async function capture(opts, log = console.log) {
 
     // ---------------------------------------------------------------- region layers, cell by cell
     const cells = grid(REGION, 0.125);
-    // Shodan charges a credit per query and the server snaps every request
-    // out to whole SHODAN_CELL_DEG cells. A 0.125-degree grid that does not
-    // line up with those cells made neighbouring pieces buy the same cells
-    // again (20 credits for 12 cells over New York), so Shodan gets a grid
-    // of exactly the server's cells: one credit each, none bought twice.
-    const shodanStep = Number(srv.mod?.SHODAN_CELL_DEG) || 0.25;
+    // Shodan charges a credit per search page. The server buys only the
+    // ground in a request it does not already hold, so the sweep uses fewer,
+    // larger pieces than the other layers: one search each, none overlapping.
+    const shodanStep = 0.25;
     const shodanCells = grid(alignTo(REGION, shodanStep), shodanStep);
     const regionParams = {
       shodan: src.shodan === 'configured' && { preset: 'all' },
@@ -482,12 +480,12 @@ export async function capture(opts, log = console.log) {
           // A hair inside the cell, so the server snaps to exactly this one.
           const inset = { south: c.south + 1e-4, west: c.west + 1e-4, north: c.north - 1e-4, east: c.east - 1e-4 };
           try {
-            // Never forced for Shodan: a forced ask re-buys a cell the server
+            // Never forced for Shodan: a forced ask re-buys ground the server
             // already holds for 30 days, and Shodan rescans over weeks.
             const answer = await getCellPatiently(srv, REGION_SPECS[name].path, { ...params, bbox: bboxStr(inset) }, log,
               { fresh: !opts.resume && name !== 'shodan' });
             if (answer?.partial) failures++;
-            // Whole Shodan cells reach past the region's edge; keep only the
+            // Shodan pieces can reach past the region's edge; keep only the
             // hosts inside it, as the snapshot covers nothing else.
             if (name === 'shodan' && Array.isArray(answer?.matches)) {
               answer.matches = answer.matches.filter((m) => m.lat >= REGION.south && m.lat <= REGION.north

@@ -343,51 +343,76 @@ e2e('search, targets and home', () => {
     assert.equal(f.lat, 51.5072);
   });
 
-  test('the home editor: open, validate, pin, and show it as pinned', async () => {
+  test('the home editor: open, fly to typed coordinates, pin the view, and show it as pinned', async () => {
     await page.click('#targets .home-edit');
     assert.equal(await page.$eval('#home-editor', (n) => n.hidden), false);
     assert.equal(await page.$eval('#targets .home-edit', (n) => n.getAttribute('aria-expanded')), 'true');
     assert.match(await text$(page, '#he-current'), /Testville.*host geolocation/);
     assert.equal(await page.$eval('#he-clear', (n) => n.disabled), true, 'nothing pinned to clear');
+    assert.equal(await page.$('#he-here'), null, 'one save button, not two');
 
+    const enterIn = async (sel) => { await page.focus(sel); await page.keyboard.press('Enter'); };
     await page.$eval('#he-lat', (n) => { n.value = ''; });
     await page.$eval('#he-lon', (n) => { n.value = '-0.12'; });
-    await page.click('#he-save');
-    await waitToast(page, /Home needs a numeric latitude and longitude/);
+    await enterIn('#he-lat');
+    await waitToast(page, /Enter a numeric latitude and longitude/);
 
     await page.$eval('#he-lat', (n) => { n.value = '95'; });
-    await page.click('#he-save');
+    await enterIn('#he-lat');
     await waitToast(page, /Latitude must be between -90 and 90/);
 
     await page.$eval('#he-lat', (n) => { n.value = '51.5'; });
+    await enterIn('#he-lon');
+    const f = (await flights(page)).at(-1);
+    assert.deepEqual([f.lat, f.lon], [51.5, -0.12], 'Enter in Lat/Lon flies there');
+    assert.equal(await page.evaluate(() => WV.home.source), 'geoip', 'flying there pins nothing');
+
+    // Arrive, facing east-north-east and tilted, then pin it.
+    await page.evaluate(() => {
+      WV.viewer.camera.cancelFlight();
+      WV.viewer.camera.setView({
+        destination: Cesium.Cartesian3.fromDegrees(-0.12, 51.5, 2000),
+        orientation: { heading: Cesium.Math.toRadians(70), pitch: Cesium.Math.toRadians(-35), roll: 0 },
+      });
+    });
     await page.$eval('#he-name', (n) => { n.value = 'The Office'; });
-    await page.focus('#he-name');
-    await page.keyboard.press('Enter');
-    await waitToast(page, /Home set: The Office/);
+    await page.click('#he-save');
+    await waitToast(page, /Home pinned: The Office/);
+    const h = await page.evaluate(() => WV.home);
+    assert.ok(Math.abs(h.h - 2000) < 1, 'altitude');
+    assert.ok(Math.abs(h.heading - 70) < 0.01, 'heading');
+    assert.ok(Math.abs(h.pitch - -35) < 0.01, 'tilt');
     assert.equal(await text$(page, '#hud-home'), 'The Office');
     assert.match(await page.$eval('#hud-home', (n) => n.title), /^Pinned home — 51\.5000°N 0\.1200°W$/);
     assert.equal(await hasClass(page, '#he-current', 'pinned'), true);
     assert.equal(await page.$eval('#he-clear', (n) => n.disabled), false);
     await waitSaved(page, (st) => st?.home?.label === 'The Office');
     const saved = JSON.parse(await page.evaluate(() => localStorage.getItem('openpanopticon.settings.v1')));
-    assert.deepEqual({ lat: saved.home.lat, lon: saved.home.lon, label: saved.home.label, source: saved.home.source },
-      { lat: 51.5, lon: -0.12, label: 'The Office', source: 'manual' });
+    assert.equal(saved.home.source, 'manual');
+    assert.equal(saved.home.label, 'The Office');
+    assert.ok(Math.abs(saved.home.lat - 51.5) < 1e-6 && Math.abs(saved.home.lon - -0.12) < 1e-6);
+    assert.ok(Math.abs(saved.home.heading - 70) < 0.01 && Math.abs(saved.home.pitch - -35) < 0.01);
   });
 
-  test('⌂ Home flies to the pinned home', async () => {
+  test('⌂ Home flies to the pinned home, facing the way it was pinned', async () => {
     await page.click('#targets .home');
     const f = (await flights(page)).at(-1);
-    assert.equal(f.lat, 51.5);
+    assert.ok(Math.abs(f.lat - 51.5) < 1e-6);
+    assert.ok(Math.abs(f.heading - 70) < 0.01 && Math.abs(f.pitch - -35) < 0.01);
   });
 
-  test('"Use current view" pins the camera position and altitude', async () => {
-    await lookAt(page, { lat: 40.0, lon: -75.0, h: 12_345 });
+  test('"Save as home" pins wherever the camera is now, without moving it', async () => {
+    await lookAt(page, { lat: -33.9, lon: 151.2, h: 8_000 });
+    const before = (await flights(page)).length;
     await page.$eval('#he-name', (n) => { n.value = ''; });
-    await page.click('#he-here');
-    await waitToast(page, /Home pinned: 40\.0000°N 75\.0000°W/);
+    await page.click('#he-save');
+    await waitToast(page, /Home pinned: 33\.9000°S 151\.2000°E/);
     const h = await page.evaluate(() => WV.home);
-    assert.ok(Math.abs(h.h - 12_345) < 1);
+    assert.ok(Math.abs(h.h - 8_000) < 1);
+    assert.ok(Math.abs(h.pitch - -90) < 0.01);
     assert.equal(h.source, 'manual');
+    assert.equal((await flights(page)).length, before, 'the camera stays put');
+    assert.equal(await page.$eval('#he-lat', (n) => n.value), '-33.90000');
   });
 
   test('"Geolocate host" pins the host location fresh from the server', async () => {

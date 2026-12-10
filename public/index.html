@@ -35,6 +35,7 @@
   <div id="optics"></div>
 
   <div class="toggles">
+    <button id="intel-toggle" class="tgl" aria-controls="intel" aria-expanded="false" title="News, outages, live TV and attack maps (I)"><span>DATAFEEDS</span></button>
     <button id="wx-radar" class="tgl" title="Precipitation radar (RainViewer)"><span>RADAR</span></button>
     <button id="wx-sat" class="tgl" title="Infrared cloud imagery (RainViewer)"><span>CLOUD</span></button>
     <button id="wx-imagery" class="tgl" title="Daily satellite imagery (NASA GIBS)"><span>IMAGERY</span></button>
@@ -144,6 +145,11 @@
   <span class="chev"></span>
 </button>
 
+<!-- intel panel: outages, trending, headlines, live TV and attack maps.
+     Built by js/intel.js; it sits at the left edge and pushes the sensor
+     panel over while open. -->
+<aside id="intel" aria-label="Datafeeds" aria-hidden="true"></aside>
+
 <!-- left panel -->
 <aside id="sidebar">
   <section class="panel">
@@ -169,22 +175,20 @@
               title="Look up where this machine is on the network and pin it as home">
         Geolocate host and save as home
       </button>
-      <button id="he-here" class="hm-btn he-wide" type="button"
-              title="Pin the camera’s current position and altitude as home">
-        Use current view
-      </button>
       <div class="he-grid">
         <label><span>Name</span> <input id="he-name" type="text" maxlength="48" placeholder="optional"></label>
-        <label><span>Lat</span> <input id="he-lat" type="text" inputmode="decimal" placeholder="30.2672"></label>
-        <label><span>Lon</span> <input id="he-lon" type="text" inputmode="decimal" placeholder="-97.7431"></label>
+        <label><span>Lat</span> <input id="he-lat" type="text" inputmode="decimal" placeholder="30.2672" title="Press Enter to fly here"></label>
+        <label><span>Lon</span> <input id="he-lon" type="text" inputmode="decimal" placeholder="-97.7431" title="Press Enter to fly here"></label>
       </div>
       <div class="he-actions">
-        <button id="he-save" class="hm-btn" type="button">Save as home</button>
+        <button id="he-save" class="hm-btn" type="button"
+                title="Pin the current view — position, altitude and heading — as home">Save as home</button>
         <button id="he-clear" class="hm-btn" type="button"
                 title="Forget the pinned home and go back to resolving the host each session">Clear</button>
       </div>
       <p class="hm-note" id="he-note">
-        Fly anywhere — search, or drag the globe — then <b>Use current view</b> to pin it.
+        Fly anywhere — search, drag the globe, or type Lat/Lon and press Enter — then
+        <b>Save as home</b> to pin the view as it is, heading and altitude included.
         A pinned home stays in this browser and is not sent anywhere.
       </p>
     </div>
@@ -218,7 +222,7 @@
   <!-- Whether the globe is still being drawn, so a stalled renderer can be
        told apart from stale data. -->
   <div class="cell"><label>RENDER</label><b id="hud-fps">—</b></div>
-  <div class="cell keys"><label>KEYS</label><b>1–4 optics · R sync · H hide UI · [ panel</b></div>
+  <div class="cell keys"><label>KEYS</label><b>1–4 optics · R sync · H hide UI · [ panel · I datafeeds</b></div>
 </footer>
 
 <div id="alerts"></div>

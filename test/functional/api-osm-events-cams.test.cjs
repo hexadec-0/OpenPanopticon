@@ -18,7 +18,7 @@ beforeEach(async () => {
   s.mock.reset();
   s.mod.cache.clear();
   await s.mod.clearDiskCache();
-  Object.assign(s.mod.overpassGate, { chain: Promise.resolve(), lastStartedAt: 0, minGapMs: 0, cooldownUntil: 0, consecutive429: 0, mirrors: new Map(), coolFactor: 0 });
+  Object.assign(s.mod.overpassGate, { chain: Promise.resolve(), lastStartedAt: 0, minGapMs: 0, cooldownUntil: 0, consecutive429: 0, mirrors: new Map(), coolFactor: 0, probeAfterSuccess: false });
   s.mod.overpassDense.clear();
 });
 
@@ -102,6 +102,36 @@ describe('/api/overpass request sizing', () => {
     } finally {
       s.mod.overpassLimits.queryCap = 4000;
     }
+  });
+});
+
+describe('/api/overpass when Overpass stops a query early', () => {
+  const isQuery = (url, call) => /overpass/.test(url.hostname) && call.method === 'POST';
+
+  test('a "runtime error" answer is split and asked again, never stored as complete', async () => {
+    s.mock.once(isQuery, () => json({ elements: [], remark: 'runtime error: Query timed out in "query" at line 1 after 30 seconds.' }));
+    const d = (await s.api('/api/overpass', { bbox: BBOX, presets: 'power' })).json();
+    const posts = s.mock.calls.filter((c) => c.method === 'POST' && /overpass/.test(c.url));
+    assert.ok(posts.length >= 3, `asked again in parts (${posts.length} queries)`);
+    assert.ok(d.count >= 1, 'the parts brought the data in');
+    // The 2x2 group that timed out is remembered as too heavy to share a query.
+    s.mock.calls.length = 0;
+    s.mod.cache.clear();
+    await s.mod.clearDiskCache();
+    await s.api('/api/overpass', { bbox: BBOX, presets: 'power' });
+    const again = s.mock.calls.filter((c) => c.method === 'POST' && /overpass/.test(c.url));
+    assert.equal(again.length, 4, 'one cell at a time, no doomed group query');
+  });
+
+  test('a single cell that still runs out of time is not written to disk', async () => {
+    s.mock.on(isQuery, () => json({ elements: [{ type: 'node', id: 1, lat: 35, lon: -100, tags: { power: 'substation' } }], remark: 'runtime error: Query run out of memory using about 128 MB of RAM.' }));
+    await s.api('/api/overpass', { bbox: BBOX, presets: 'power' });
+    s.mod.cache.clear();   // memory gone, as after a restart
+    const before = s.mock.calls.length;
+    await s.api('/api/overpass', { bbox: BBOX, presets: 'power', cached: '1' });
+    assert.equal(s.mock.calls.length, before, 'cached-only asks nobody');
+    const d = (await s.api('/api/overpass', { bbox: BBOX, presets: 'power', cached: '1' })).json();
+    assert.equal(d.count, 0, 'nothing partial came back from disk');
   });
 });
 
@@ -573,7 +603,7 @@ describe('/api/events', () => {
 describe('/api/webcams', () => {
   test('merges every source within the view', async () => {
     const d = (await s.api('/api/webcams', { bbox: BBOX })).json();
-    assert.deepEqual(d.bySource, { windy: 2, nycdot: 1, openwebcamdb: 1, alertca: 2, ytlive: 3, caltrans: 0, tfl: 0, digitraffic: 0, drivebc: 0, agency: 5 });
+    assert.deepEqual(d.bySource, { windy: 2, nycdot: 1, openwebcamdb: 1, alertca: 2, ytlive: 3, caltrans: 0, tfl: 0, digitraffic: 0, drivebc: 0, usgs: 1, geonet: 0, phenocam: 1, vegvesen: 0, mlitriver: 0, jma: 0, wra: 0, sct: 0, tenerife: 0, vitoria: 0, gipuzkoa: 0, aemet: 0, loireatl: 0, agency: 5 });
     assert.equal(s.mock.callsTo('dot.ca.gov').length + s.mock.callsTo('tfl.gov.uk').length + s.mock.callsTo('digitraffic').length + s.mock.callsTo('drivebc').length, 0,
       'agencies are asked only over their own area');
     assert.deepEqual(d.problems, {});
@@ -677,7 +707,7 @@ describe('/api/webcams', () => {
     const t = await startServer();
     try {
       const d = (await t.api('/api/webcams', { bbox: BBOX })).json();
-      assert.deepEqual(d.bySource, { windy: 0, nycdot: 1, openwebcamdb: 0, alertca: 2, ytlive: 0, caltrans: 0, tfl: 0, digitraffic: 0, drivebc: 0, agency: 5 });
+      assert.deepEqual(d.bySource, { windy: 0, nycdot: 1, openwebcamdb: 0, alertca: 2, ytlive: 0, caltrans: 0, tfl: 0, digitraffic: 0, drivebc: 0, usgs: 1, geonet: 0, phenocam: 1, vegvesen: 0, mlitriver: 0, jma: 0, wra: 0, sct: 0, tenerife: 0, vitoria: 0, gipuzkoa: 0, aemet: 0, loireatl: 0, agency: 5 });
       assert.equal(t.mock.callsTo('googleapis.com').length, 0);
       assert.equal(t.mock.callsTo('windy').length, 0);
     } finally { await t.close(); }
@@ -729,6 +759,144 @@ describe('/api/webcams: transport-agency cameras', () => {
     const d = (await s.api('/api/webcams', { bbox: '51.5,-0.2,51.7,0.1' })).json();
     assert.match(d.problems.tfl, /503/);
     assert.equal(d.bySource.caltrans, 0);
+  });
+});
+
+describe('/api/webcams: credited publishers', () => {
+  const cams = async (bbox, source) => (await s.api('/api/webcams', { bbox })).json().webcams.filter((c) => c.source === source);
+
+  test('USGS HIVIS: newest picture by fixed address; hidden, retired and http cameras dropped; credited', async () => {
+    const c = await cams(BBOX, 'usgs');
+    assert.deepEqual(c.map((x) => x.id), ['usgs:TX_Test_Creek']);
+    assert.equal(c[0].image, 'https://usgs-nims-images.s3.amazonaws.com/720/TX_Test_Creek/TX_Test_Creek_newest.jpg');
+    assert.equal(c[0].link, 'https://apps.usgs.gov/hivis/camera/TX_Test_Creek');
+    assert.equal(c[0].credit, 'Credit: U.S. Geological Survey');
+    assert.equal(c[0].licence.name, 'Public domain');
+    assert.equal(c[0].publisher, 'U.S. Geological Survey');
+    assert.equal(new URL(s.mock.callsTo('api.waterdata.usgs.gov')[0].url).searchParams.get('enabled'), 'true');
+    await s.api('/api/webcams', { bbox: BBOX });
+    assert.equal(s.mock.callsTo('api.waterdata.usgs.gov').length, 1, 'the list is held');
+  });
+
+  test('PhenoCam: only active sites with a picture this week', async () => {
+    const c = await cams(BBOX, 'phenocam');
+    assert.deepEqual(c.map((x) => x.id), ['phenocam:testprairie']);
+    assert.equal(c[0].image, 'https://phenocam.nau.edu/data/latest/testprairie.jpg');
+    assert.equal(c[0].title, 'Test Prairie grassland');
+    assert.equal(c[0].credit, 'Imagery provided by the PhenoCam Network');
+    assert.equal(c[0].licence.url, 'https://creativecommons.org/licenses/by/4.0/');
+  });
+
+  test('GeoNet: fixed volcano cameras placed at their mounts, nothing fetched', async () => {
+    const c = await cams('-39.5,175.3,-38.9,175.9', 'geonet');
+    assert.ok(c.some((x) => x.id === 'geonet:ruapehusouth'));
+    assert.equal(c.find((x) => x.id === 'geonet:tongariro').image, 'https://images.geonet.org.nz/volcano/cameras/latest/tongariro.jpg');
+    assert.match(c[0].credit, /GeoNet programme/);
+    assert.equal(s.mock.callsTo('geonet.org.nz').length, 0);
+  });
+
+  test('Statens vegvesen: WFS layer, camera faults marked, unsafe pictures dropped', async () => {
+    const c = await cams('59.8,10.6,60.0,10.9', 'vegvesen');
+    assert.deepEqual(c.map((x) => x.id).sort(), ['vegvesen:3000063_1', 'vegvesen:3000064_1']);
+    assert.equal(c.find((x) => x.id === 'vegvesen:3000064_1').status, 'camera fault');
+    assert.equal(c[0].licence.name, 'NLOD 2.0');
+  });
+
+  test('MLIT rivers: national offices credited to their bureau, prefecture cameras kept without, foreign pictures dropped', async () => {
+    const c = await cams('37.8,140.5,37.9,140.7', 'mlitriver');
+    assert.deepEqual(c.map((x) => x.id).sort(), ['mlit:100000001', 'mlit:221063007']);
+    const nat = c.find((x) => x.id === 'mlit:221063007');
+    assert.equal(nat.credit, '出典：国土交通省東北地方整備局ホームページ');
+    assert.equal(nat.publisher, 'Tohoku Regional Development Bureau, MLIT (Japan)');
+    assert.equal(nat.place, '福島市');
+    assert.equal(nat.title, '阿武隈川 徳江大橋下流');
+    const pref = c.find((x) => x.id === 'mlit:100000001');
+    assert.equal(pref.credit, undefined);
+    assert.equal(pref.category, '福島県');
+  });
+
+  test('JMA: cameras from the map GeoJSON, pictures through /cams/frame', async () => {
+    const c = await cams('35.2,138.6,35.5,138.9', 'jma');
+    assert.deepEqual(c.map((x) => x.id), ['jma:31401']);
+    assert.equal(c[0].image, '/cams/frame?kind=jma&id=31401');
+    assert.equal(c[0].credit, '出典：気象庁ホームページ');
+  });
+
+  test('Catalonia: only SCT cameras, relative picture addresses made absolute', async () => {
+    const c = await cams('41.4,2.1,41.5,2.3', 'sct');
+    assert.deepEqual(c.map((x) => x.id), ['sct:5806']);
+    assert.equal(c[0].image, 'https://mct.gencat.cat/mct2bo/RenderService?sctidcam=nc87.gif');
+    assert.equal(c[0].credit, 'Font: Servei Català de Trànsit, Generalitat de Catalunya');
+  });
+
+  test('Tenerife: ISO-8859-1 titles read right, disabled cameras dropped', async () => {
+    const c = await cams('28.4,-16.4,28.5,-16.2', 'tenerife');
+    assert.deepEqual(c.map((x) => x.id), ['tenerife:2701002-131']);
+    assert.equal(c[0].title, 'TV 13.1 Vía Ronda');
+    assert.equal(c[0].image, 'https://cic.tenerife.es/e-Traffic3/data/camara-2701002-131.jpg');
+  });
+
+  test('Vitoria-Gasteiz: the city service only, Spanish name with the Basque as the view', async () => {
+    const c = await cams('42.8,-2.75,42.9,-2.6', 'vitoria');
+    assert.deepEqual(c.map((x) => x.id), ['vitoria:CM06_ROI_4']);
+    assert.equal(c[0].title, 'Aguirrelanda-Portal de Arriaga');
+    assert.equal(c[0].description, 'Agirrelanda - Arriagako Atea');
+    assert.equal(c[0].status, 'active');
+  });
+
+  test('Taiwan WRA: documented fields, http pictures dropped', async () => {
+    const c = await cams('24.9,121.4,25.1,121.6', 'wra');
+    assert.deepEqual(c.map((x) => x.id), ['wra:C001']);
+    assert.equal(c[0].title, '中正橋 Cam 1');
+    assert.match(c[0].credit, /經濟部水利署/);
+  });
+
+  test('Gipuzkoa, Izaña and Loire-Atlantique: listed cameras, approximate where named for a place', async () => {
+    const g = await cams('43.25,-2.05,43.35,-1.95', 'gipuzkoa');
+    const kontxa = g.find((x) => x.id === 'gipuzkoa:beach:kontxa');
+    assert.equal(kontxa.hls, 'https://58f14c0895a20.streamlock.net/camaramar/GIP_kontxa_169.stream/playlist.m3u8');
+    assert.equal(kontxa.placement, 'listed');
+    assert.equal(g.find((x) => x.id === 'gipuzkoa:river:lasarte').embed, 'https://iariosweb.streamingipcam.com/player.html?stream=lasarte');
+    assert.equal(kontxa.licence.name, 'CC BY-SA 4.0');
+    const a = await cams('28.2,-16.6,28.4,-16.4', 'aemet');
+    assert.equal(a.length, 7);
+    assert.match(a[0].credit, /Agencia Estatal de Meteorología/);
+    const l = await cams('47.1,-2.3,47.35,-1.6', 'loireatl');
+    assert.equal(l.length, 5);
+    assert.equal(l.find((x) => x.id === 'loireatl:psn').image, '/cams/frame?kind=loireatl&id=psn');
+  });
+
+  test('OSIRIS cameras from a credited publisher carry its credit', () => {
+    const { withCredit } = s.mod;
+    assert.equal(withCredit({ source: 'agency', image: 'https://tdcctv.data.one.gov.hk/K109F.JPG' }).publisher, 'Transport Department, Hong Kong');
+    assert.equal(withCredit({ source: 'agency', image: 'https://www.vegagerdin.is/vgdata/vefmyndavelar/x.jpg' }).licence.name, 'CC BY 4.0');
+    assert.equal(withCredit({ source: 'agency', image: 'https://informo.madrid.es/cameras/Camara1.jpg' }).credit, 'Origen de los datos: Ayuntamiento de Madrid');
+    assert.equal(withCredit({ source: 'agency', image: 'https://opendata.toronto.ca/transportation/x.jpg' }).publisher, 'City of Toronto');
+    assert.equal(withCredit({ source: 'agency', image: 'https://download.data.grandlyon.com/files/rdata/x.JPG' }).licence.name, 'Licence Ouverte 2.0');
+    assert.equal(withCredit({ source: 'agency', image: '/cams/frame?id=4703&kind=singapore' }).publisher, 'Land Transport Authority, Singapore');
+    assert.equal(withCredit({ source: 'agency', image: 'https://cams.example.gov/1.jpg' }).credit, undefined);
+    assert.equal(withCredit({ source: 'digitraffic' }).credit, 'Source: Fintraffic / digitraffic.fi, license CC 4.0 BY');
+  });
+});
+
+describe('/cams/frame: renamed pictures', () => {
+  const frame = (q) => fetch(`${s.base}/cams/frame?${new URLSearchParams(q)}`, { redirect: 'manual' });
+
+  test('JMA: redirects to the newest picture on the camera page', async () => {
+    const r = await frame({ kind: 'jma', id: '31401' });
+    assert.equal(r.status, 302);
+    assert.equal(r.headers.get('location'), 'https://www.data.jma.go.jp/vois/data/obs/camera/314_123/20261204115601.jpg');
+    await frame({ kind: 'jma', id: '31401' });
+    assert.equal(s.mock.callsTo('volcam.php').length, 1, 'held for a minute');
+  });
+
+  test('Loire-Atlantique: the current file address by name; unknown names refused', async () => {
+    const r = await frame({ kind: 'loireatl', id: 'psn' });
+    assert.equal(r.status, 302);
+    assert.match(r.headers.get('location'), /\/files\/f3bb97$/);
+    assert.equal((await frame({ kind: 'loireatl', id: 'coueron1' })).status, 404);
+    assert.equal((await frame({ kind: 'loireatl', id: '../x' })).status, 400);
+    assert.equal((await frame({ kind: 'jma', id: 'abc' })).status, 400);
   });
 });
 

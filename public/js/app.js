@@ -15,6 +15,8 @@ import { NightOverlay } from './night.js';
 import { UniformDetail } from './uniform.js';
 import { installTileCache } from './tilecache.js';
 import { installConfigMenu } from './config.js';
+import { installRenderGuard } from './renderguard.js';
+import { IntelPanel } from './intel.js';
 import {
   ShodanLayer, FlightLayer, SatelliteLayer, OverpassLayer, WebcamLayer,
   EventLayer, AlprLayer, VesselLayer, NetInfraLayer, IotLayer, TrafficLayer, YoutubeLayer,
@@ -208,8 +210,21 @@ class OpenPanopticon {
     for (const id of ['events', 'iot']) {
       if (this.layers[id] && Number.isFinite(keep[id])) this.layers[id].cacheTtlMs = keep[id];
     }
+    // Size Shodan views by the server's rules, so the browser and the server
+    // agree on which ground is already held.
+    const sv = cfg.shodanView || {};
+    if (this.layers.shodan) {
+      for (const k of ['maxDeg', 'minPieceDeg', 'sampleMinShare']) {
+        if (Number(sv[k]) > 0) this.layers.shodan[k] = Number(sv[k]);
+      }
+    }
     // The same file sets how long an aircraft trail segment stays drawn.
     if (Number.isFinite(keep.flightTrails)) this.layers.flights.trailMaxAgeMs = keep.flightTrails;
+    // And how often the intel panel refreshes itself.
+    if (Number.isFinite(keep.intel)) {
+      this.intelRefreshMs = keep.intel;
+      this.intel?.setRefresh(keep.intel);
+    }
 
     this.weather = new WeatherOverlay(this.viewer);
     this.imagery = new ImageryOverlay(this.viewer);
@@ -344,6 +359,10 @@ class OpenPanopticon {
       // video through. Billboards and labels, most of what is on screen, are
       // unaffected; only polygon and polyline edges lose some smoothing.
       msaaSamples: 1,
+      // A render error no longer stops the globe behind Cesium's panel: the
+      // render guard below removes what caused it and draws on, and shows
+      // the panel itself only if the error will not clear.
+      showRenderLoopErrors: false,
     };
 
     // Set the ground layer explicitly in both cases.
@@ -379,6 +398,12 @@ class OpenPanopticon {
     opts.depthPlaneEllipsoidOffset = -10_000;
 
     this.viewer = new Cesium.Viewer('globe', opts);
+    // One record with a position that is not a number used to freeze the
+    // globe for good (RangeError: Invalid array length). See renderguard.js.
+    this.renderGuard = installRenderGuard(this.viewer, {
+      label: (id) => this.layers?.[id]?.label || id,
+      notify: (msg) => this.toast(msg),
+    });
     const scene = this.viewer.scene;
     // A frame budget. Left alone, Cesium draws every display refresh (60 to
     // 144 a second) even when nothing on the globe moves, and Chrome draws
@@ -563,15 +588,19 @@ class OpenPanopticon {
     }
     const h = this.home;
     const height = Number.isFinite(h.h) ? h.h : 4500;
+    // A home pinned from the view carries the heading and tilt it was seen
+    // at; a geolocated one has neither and opens north-up at the usual tilt.
+    const heading = Number.isFinite(h.heading) ? h.heading : 0;
+    const pitch = Number.isFinite(h.pitch) ? h.pitch : -40;
     if (initial) {
       // Jump straight there on boot — a 2s flight from a default position
       // the user never asked for is just a delay.
       this.viewer.camera.setView({
         destination: Cesium.Cartesian3.fromDegrees(h.lon, h.lat, height),
-        orientation: { heading: 0, pitch: Cesium.Math.toRadians(-40), roll: 0 },
+        orientation: { heading: Cesium.Math.toRadians(heading), pitch: Cesium.Math.toRadians(pitch), roll: 0 },
       });
     } else {
-      this.flyTo({ lat: h.lat, lon: h.lon, h: height });
+      this.flyTo({ lat: h.lat, lon: h.lon, h: height, heading, pitch });
     }
     this.renderHome();
   }
@@ -618,7 +647,7 @@ class OpenPanopticon {
    * is silent and ugly: Cartesian3.fromDegrees(NaN, NaN) puts the camera at
    * the centre of the earth and the operator just sees black.
    */
-  setHome({ lat, lon, h, label, source = 'manual' }) {
+  setHome({ lat, lon, h, heading, pitch, label, source = 'manual' }) {
     const la = coordNum(lat);
     const lo = coordNum(lon);
     if (!Number.isFinite(la) || !Number.isFinite(lo)) {
@@ -635,20 +664,35 @@ class OpenPanopticon {
       label: (label || '').trim() || OpenPanopticon.coordLabel(la, lo),
       source,
     };
+    // Degrees, like lat/lon. Absent rather than 0 when not given, so a
+    // geolocated home keeps the default tilt instead of looking straight
+    // at the horizon.
+    if (Number.isFinite(heading)) this.home.heading = ((heading % 360) + 360) % 360;
+    if (Number.isFinite(pitch)) this.home.pitch = clampNum(pitch, -90, 0);
     this.renderHome();
     this.persist();
     return true;
   }
 
-  /** Pin wherever the camera is now, including how far out it is. */
+  /**
+   * Pin the view exactly as it is: where the camera is, how high, which way
+   * it faces and how far it is tilted, so ⌂ Home puts you back in the same
+   * picture rather than merely over the same spot.
+   */
   setHomeFromView() {
-    const c = this.viewer.camera.positionCartographic
-      || Cesium.Cartographic.fromCartesian(this.viewer.camera.position);
+    const cam = this.viewer.camera;
+    const c = cam.positionCartographic || Cesium.Cartographic.fromCartesian(cam.position);
     if (!c) { this.toast('Could not read the camera position.'); return; }
-    const lat = Cesium.Math.toDegrees(c.latitude);
-    const lon = Cesium.Math.toDegrees(c.longitude);
     const name = $('#he-name')?.value?.trim();
-    if (this.setHome({ lat, lon, h: c.height, label: name, source: 'manual' })) {
+    if (this.setHome({
+      lat: Cesium.Math.toDegrees(c.latitude),
+      lon: Cesium.Math.toDegrees(c.longitude),
+      h: c.height,
+      heading: Cesium.Math.toDegrees(cam.heading),
+      pitch: Cesium.Math.toDegrees(cam.pitch),
+      label: name,
+      source: 'manual',
+    })) {
       this.syncHomeInputs();
       this.toast(`Home pinned: ${this.home.label}`);
     }
@@ -701,10 +745,10 @@ class OpenPanopticon {
       ? h.label : '';
   }
 
-  flyTo({ lat, lon, h = 3000 }) {
+  flyTo({ lat, lon, h = 3000, heading = 0, pitch = -40 }) {
     this.viewer.camera.flyTo({
       destination: Cesium.Cartesian3.fromDegrees(lon, lat, h),
-      orientation: { heading: 0, pitch: Cesium.Math.toRadians(-40), roll: 0 },
+      orientation: { heading: Cesium.Math.toRadians(heading), pitch: Cesium.Math.toRadians(pitch), roll: 0 },
       duration: 2.0,
     });
   }
@@ -1468,6 +1512,12 @@ class OpenPanopticon {
     this.buildSearch();
     this.trackChromeSizes();
     this.buildSidebarToggle();
+    this.intel = new IntelPanel({
+      toast: (msg) => this.toast(msg),
+      // High enough to see the whole country the outage is reported for.
+      flyTo: ({ lat, lon }) => this.flyTo({ lat, lon, h: 3_500_000, pitch: -90 }),
+      refreshMs: this.intelRefreshMs,
+    }).install();
     this.buildWeatherBar();
     this.buildImageryBar();
     this.buildLabelsBar();
@@ -1513,6 +1563,7 @@ class OpenPanopticon {
       this.resetting = true;
       clearTimeout(this._persistTimer);
       Settings.clear();
+      this.intel?.clearSaved();
       this.toast('Saved settings cleared — reloading with defaults.');
       setTimeout(() => location.reload(), 700);
     };
@@ -1553,6 +1604,7 @@ class OpenPanopticon {
       if (e.key === 'c') $('#cycle-toggle').click();
       if (e.key === 'Escape') this.closeDetail();
       if (e.key === 'h') document.body.classList.toggle('chrome-hidden');
+      if (e.key === 'i') this.intel?.toggle();
       if (e.key === '[') {
         this.setSidebarCollapsed(!document.body.classList.contains('sidebar-collapsed'));
         this.persist();
@@ -2236,6 +2288,7 @@ class OpenPanopticon {
     try {
       const d = await api('/api/shodan/credits');
       this.shodanCredits = Number(d?.query_credits);
+      this.shodanDaily = d?.daily && Number(d.daily.limit) > 0 ? d.daily : null;
       if (Number.isFinite(this.shodanCredits) && this.shodanCredits <= 25) {
         this.toast(`Shodan: ${this.shodanCredits} query credits left.`);
       }
@@ -2671,24 +2724,26 @@ class OpenPanopticon {
 
   buildHomeEditor() {
     $('#he-geolocate').onclick = () => this.geolocateHost();
-    $('#he-here').onclick = () => this.setHomeFromView();
     $('#he-clear').onclick = () => this.clearHome();
-
-    const save = () => {
-      const ok = this.setHome({
-        lat: $('#he-lat').value,
-        lon: $('#he-lon').value,
-        // Keep the height already pinned, so correcting a typo in the
-        // coordinates does not silently reset how far out home sits.
-        h: this.home?.h,
-        label: $('#he-name').value,
-        source: 'manual',
-      });
-      if (ok) { this.syncHomeInputs(); this.toast(`Home set: ${this.home.label}`); this.goHome(); }
+    // Save pins the view as it stands. Lat/Lon are a way to get there:
+    // Enter in either flies to the typed point, and Save then pins it.
+    $('#he-save').onclick = () => this.setHomeFromView();
+    $('#he-name').onkeydown = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); this.setHomeFromView(); }
     };
-    $('#he-save').onclick = save;
-    for (const id of ['#he-lat', '#he-lon', '#he-name']) {
-      $(id).onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } };
+    const go = () => {
+      const lat = coordNum($('#he-lat').value);
+      const lon = coordNum($('#he-lon').value);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        this.toast('Enter a numeric latitude and longitude.'); return;
+      }
+      if (lat < -90 || lat > 90) { this.toast('Latitude must be between -90 and 90.'); return; }
+      if (lon < -180 || lon > 180) { this.toast('Longitude must be between -180 and 180.'); return; }
+      const c = this.viewer.camera.positionCartographic;
+      this.flyTo({ lat, lon, h: c?.height || this.home?.h || 4500 });
+    };
+    for (const id of ['#he-lat', '#he-lon']) {
+      $(id).onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); go(); } };
     }
   }
 
@@ -2901,12 +2956,9 @@ class OpenPanopticon {
             bits.push(`A sample: the first ${layer.pages} page${layer.pages === 1 ? '' : 's'}`
               + ` of ${layer.total.toLocaleString()} matching services`);
           }
-          if (layer.cellDeg) {
-            bits.push(layer.complete
-              ? `One query covers a ${layer.cellDeg}° cell (~${
-                Math.round(layer.cellDeg * 111)}km) and serves every zoom inside it`
-              : 'Zooming in asks about the smaller area, so a city is not shown the wider area\'s sample');
-          }
+          bits.push(layer.complete
+            ? 'Each search is the view on screen; moving on buys only the ground not yet held'
+            : 'Zooming well in asks about the smaller area, so a city is not shown the wider area\'s sample');
           if (layer.partial) bits.push(`Stopped after page ${layer.pages}: ${layer.partial}`);
           const p = layer.lookupProgress();
           if (!layer.lookupsOn) {
@@ -2927,6 +2979,9 @@ class OpenPanopticon {
             + 'separate from the FETCH ceiling');
           if (this.shodanCredits != null) {
             bits.push(`${this.shodanCredits.toLocaleString()} query credits left`);
+          }
+          if (this.shodanDaily) {
+            bits.push(`${this.shodanDaily.spent} of today's ${this.shodanDaily.limit} credits spent`);
           }
           cnt.title = bits.join('\n');
         } else if (layer.bySource) {

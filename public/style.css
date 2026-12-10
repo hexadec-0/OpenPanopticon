@@ -1094,3 +1094,253 @@ body.resizing-detail #detail { transition: none; }
   white-space: normal;
 }
 #detail .street-view .cam-frame { min-height: 260px; }
+
+/* ---------------------------------------------------------------- */
+/* Intel panel                                                       */
+/* ---------------------------------------------------------------- */
+
+/* The width is set on :root by js/intel.js as it is dragged; this is the
+   default before then. The sensor panel and the toasts follow it. */
+:root { --intel-w: 380px; }
+
+/* Header, then screens (a fixed height), then the feeds, which scroll on
+   their own so a playing screen never scrolls out of view. */
+#intel {
+  position: fixed; top: var(--topbar-h); bottom: var(--hud-h); left: 0; z-index: 17;
+  width: var(--intel-w); max-width: 100vw;
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--panel-solid);
+  border-right: 1px solid var(--line);
+  transform: translateX(-100%); pointer-events: none; visibility: hidden;
+  transition: transform .28s cubic-bezier(.2,.8,.25,1), visibility 0s linear .28s;
+}
+body.intel-open #intel {
+  transform: none; pointer-events: auto; visibility: visible;
+  transition: transform .28s cubic-bezier(.2,.8,.25,1);
+}
+
+/* The sensor panel, its handle and the toasts move over to make room. */
+#sidebar { transition: opacity .3s ease, transform .28s cubic-bezier(.2,.8,.25,1), left .28s cubic-bezier(.2,.8,.25,1); }
+#sidebar-toggle { transition: left .28s cubic-bezier(.2,.8,.25,1), color .15s ease; }
+body.intel-open #sidebar { left: var(--intel-w); }
+body.intel-open #sidebar-toggle { left: calc(306px + var(--intel-w)); }
+body.intel-open.sidebar-collapsed #sidebar-toggle { left: var(--intel-w); }
+body.intel-open #alerts { left: calc(318px + var(--intel-w)); }
+body.intel-open.sidebar-collapsed #alerts { left: calc(34px + var(--intel-w)); }
+.chrome-hidden #intel { opacity: 0; pointer-events: none; }
+
+/* While a handle is dragged nothing animates behind it, and players cannot
+   catch the pointer. */
+body.resizing-intel { user-select: none; }
+body.resizing-intel-w { cursor: ew-resize; }
+body.resizing-intel-h { cursor: ns-resize; }
+body.resizing-intel #intel iframe { pointer-events: none; }
+body.resizing-intel #sidebar, body.resizing-intel #sidebar-toggle, body.resizing-intel #intel { transition: none; }
+
+/* right-edge width handle, with a grip in the middle */
+.intel-resize {
+  position: absolute; top: 0; right: 0; bottom: 0; width: 8px; z-index: 5;
+  cursor: ew-resize; touch-action: none;
+}
+.intel-resize::after {
+  content: ''; position: absolute; right: 2px; top: 50%; width: 4px; height: 44px; margin-top: -22px;
+  border-radius: 2px; background: var(--line); transition: background .15s ease;
+}
+.intel-resize:hover::after, body.resizing-intel-w .intel-resize::after { background: var(--hud); }
+
+/* top-bar button (no outage count on it: that is in the Outages tab) */
+#intel-toggle { display: inline-flex; align-items: center; gap: 5px; }
+
+.intel-head {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 6px;
+  padding: 10px 12px; border-bottom: 1px solid var(--line);
+}
+.intel-head h2 {
+  margin: 0; flex: 0 0 auto; font-size: 10px; font-weight: 700;
+  letter-spacing: .2em; text-transform: uppercase; color: var(--hud);
+}
+.intel-stamp { flex: 1; font-size: 10px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.intel-stamp.busy { animation: pulse 1.2s ease-in-out infinite; }
+.intel-ibtn {
+  flex: 0 0 auto; display: inline-grid; place-items: center;
+  width: 26px; height: 26px; padding: 0;
+  background: rgba(255,255,255,.03); color: var(--dim);
+  border: 1px solid var(--line); border-radius: 3px;
+  font: 500 13px/1 var(--mono); cursor: pointer; text-decoration: none;
+  transition: all .15s ease;
+}
+.intel-ibtn:hover:not(:disabled), .intel-ibtn.active, .intel-ibtn[aria-pressed="true"] { color: var(--hud); border-color: rgba(57,255,136,.45); }
+.intel-ibtn:disabled { opacity: .4; cursor: default; }
+
+/* screens ----------------------------------------------------------- */
+
+.intel-screens { flex: 0 0 auto; padding: 8px 12px 8px; }
+.intel-screens-bar { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.intel-label {
+  font-size: 10px; font-weight: 700; letter-spacing: .16em; text-transform: uppercase; color: var(--dim);
+}
+.intel-screens-note {
+  flex: 1; min-width: 0; margin: 0; text-align: right;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.intel-grid {
+  display: grid; gap: 8px; margin-top: 8px;
+  grid-template-columns: repeat(var(--cols, 1), minmax(0, 1fr));
+  grid-template-rows: repeat(var(--rows, 1), minmax(0, 1fr));
+}
+.intel-tile { display: flex; flex-direction: column; gap: 4px; min-height: 0; min-width: 0; }
+.intel-tile-bar { flex: 0 0 auto; display: flex; gap: 4px; align-items: center; }
+.intel-tile-bar .intel-screen-pick { flex: 1; min-width: 0; padding: 4px 6px; font-size: 11px; }
+.intel-tile-bar .intel-ibtn { width: 24px; height: 24px; font-size: 12px; }
+.intel-grid.single [data-act="remove"] { display: none; }
+.intel-stage {
+  position: relative; flex: 1; min-height: 0;
+  background: #000; border: 1px solid var(--line); border-radius: 3px; overflow: hidden;
+}
+.intel-stage iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+/* Pages drawn at their own width and scaled down to the tile (js/intel.js fitFrame). */
+.intel-stage.scaled iframe { right: auto; bottom: auto; transform-origin: 0 0; }
+/* A page that refuses to be framed: a notice and a button instead. */
+.intel-noframe { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 12px; text-align: center; }
+.intel-noframe p { margin: 0; font-size: 11px; color: var(--dim); }
+.intel-noframe-open { text-decoration: none; }
+/* Cropped attack maps: the margin around the crop matches Radar's dark ocean. */
+.intel-stage.scaled { background: #111; }
+/* A custom screen with no address yet: the address box in place of a page. */
+.intel-stage.blank { background: rgba(255,255,255,.02); border-style: dashed; overflow-y: auto; }
+.intel-url-form { position: absolute; inset: 0; padding: 12px; display: flex; flex-direction: column; justify-content: center; gap: 6px; }
+.intel-url-label { font-size: 10px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: var(--dim); }
+.intel-url-row { display: flex; gap: 6px; }
+.intel-url-row input { flex: 1; min-width: 0; }
+.intel-url-err { margin: 0; min-height: 1em; font-size: 10.5px; color: #ff8fa8; }
+.intel-url-err:empty { display: none; }
+.intel-url-form .intel-note { margin: 0; }
+.intel-ibtn[hidden] { display: none; }
+.intel-screens.off .intel-grid, .intel-screens.off .intel-screens-note,
+.intel-screens.off [data-act="add"] { display: none; }
+#intel.screens-off .intel-split { display: none; }
+
+/* the bar that shares the height between screens and feeds */
+.intel-split {
+  flex: 0 0 auto; height: 9px; cursor: ns-resize; touch-action: none; position: relative;
+  border-top: 1px solid var(--line);
+}
+.intel-split::after {
+  content: ''; position: absolute; left: 50%; top: 2px; width: 44px; height: 4px; margin-left: -22px;
+  border-radius: 2px; background: var(--line); transition: background .15s ease;
+}
+.intel-split:hover::after, body.resizing-intel-h .intel-split::after { background: var(--hud); }
+
+/* feeds ------------------------------------------------------------- */
+
+.intel-feeds { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.intel-feeds::-webkit-scrollbar { width: 6px; }
+.intel-feeds::-webkit-scrollbar-thumb { background: rgba(120,160,150,.25); border-radius: 3px; }
+.intel-tabs {
+  position: sticky; top: 0; z-index: 1;
+  display: flex; gap: 4px; padding: 6px 12px 8px;
+  background: var(--panel-solid); border-bottom: 1px solid var(--line);
+}
+.intel-tab {
+  flex: 1; padding: 6px 4px;
+  background: rgba(255,255,255,.03); color: var(--dim);
+  border: 1px solid var(--line); border-radius: 3px;
+  font: 500 10px/1 var(--mono); letter-spacing: .1em; text-transform: uppercase; cursor: pointer;
+}
+.intel-tab:hover { color: var(--text); }
+.intel-tab.active { color: var(--hud); border-color: rgba(57,255,136,.5); background: rgba(57,255,136,.08); }
+.intel-tab-n { color: #ffd166; }
+.intel-tab-n.severe { color: var(--danger); }
+.intel-pane { padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 8px; }
+.intel-pane[hidden] { display: none; }
+
+.intel-note { margin: 4px 0 0; font-size: 10.5px; line-height: 1.45; color: var(--dim); }
+.intel-note a { color: var(--text); }
+.intel-note.bad { color: #ff8fa8; }
+.intel-h {
+  margin: 10px 0 2px; font-size: 10px; font-weight: 700;
+  letter-spacing: .16em; text-transform: uppercase; color: var(--dim);
+}
+.intel-h small { font-weight: 400; letter-spacing: .04em; text-transform: none; margin-left: 6px; opacity: .8; }
+.intel-link { color: var(--text); text-decoration: none; }
+.intel-link:hover { color: var(--hud); text-decoration: underline; }
+
+/* outages ------------------------------------------------------------ */
+
+.intel-sumline { font-size: 11px; color: var(--dim); }
+.intel-sumline b { font-weight: 700; }
+.st-critical, .st-major { --st: var(--danger); }
+.st-minor { --st: #ffd166; }
+.st-maintenance { --st: #9fd8ff; }
+.st-unknown { --st: #6b7d78; }
+.st-ok { --st: var(--hud); }
+.intel-sumline .st-major, .intel-sumline .st-minor, .intel-sumline .st-maintenance,
+.intel-sumline .st-unknown { color: var(--st); }
+.intel-filter { font-size: 11px; color: var(--dim); }
+
+.intel-svc {
+  display: flex; gap: 9px; padding: 8px 9px;
+  border: 1px solid var(--line); border-left: 3px solid var(--st, var(--line)); border-radius: 3px;
+  background: rgba(255,255,255,.015);
+}
+.intel-svc.st-critical, .intel-svc.st-major { background: rgba(255,45,85,.07); }
+.intel-svc .dot {
+  flex: 0 0 auto; width: 8px; height: 8px; margin-top: 4px; border-radius: 50%;
+  background: var(--st); box-shadow: 0 0 8px var(--st);
+}
+.intel-svc-main { flex: 1; min-width: 0; }
+.intel-svc-head { display: flex; align-items: baseline; gap: 8px; }
+.intel-svc-name { font-size: 12px; font-weight: 500; color: var(--text); text-decoration: none; }
+.intel-svc-name:hover { color: var(--hud); }
+.intel-svc-head small { margin-left: auto; font-size: 9.5px; color: var(--dim); white-space: nowrap; }
+.intel-svc-sum { font-size: 10.5px; color: var(--st); margin-top: 1px; }
+.intel-inc { margin: 6px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.intel-inc li { font-size: 11px; line-height: 1.4; }
+.intel-inc small, .intel-list small, .intel-sub small { display: block; font-size: 9.5px; color: var(--dim); }
+.intel-inc p, .intel-list p { margin: 2px 0 0; font-size: 10.5px; color: var(--dim); }
+.intel-aff { margin: 6px 0 0; font-size: 10px; color: var(--dim); }
+
+.intel-ok-list, .intel-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.intel-chip {
+  padding: 3px 7px; font: 400 10px/1.3 var(--mono);
+  background: rgba(255,255,255,.03); color: var(--dim);
+  border: 1px solid var(--line); border-radius: 10px; cursor: pointer; text-decoration: none;
+}
+.intel-chip.st-ok::before { content: '● '; color: var(--hud); font-size: 8px; }
+.intel-chip:hover { color: var(--text); }
+.intel-chip.active { color: var(--hud); border-color: rgba(57,255,136,.5); background: rgba(57,255,136,.08); }
+
+.intel-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; }
+.intel-list > li { padding: 6px 0; border-bottom: 1px solid rgba(120,160,150,.1); font-size: 11.5px; line-height: 1.4; }
+.intel-list > li:last-child { border-bottom: 0; }
+.intel-row-btn {
+  display: flex; width: 100%; gap: 8px; padding: 0;
+  background: none; border: 0; color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.intel-row-btn span { flex: 1; }
+.intel-row-btn b { color: #ffd166; font-weight: 500; font-size: 10.5px; }
+.intel-row-btn:hover:not(:disabled) span { color: var(--hud); }
+.intel-row-btn:disabled { cursor: default; }
+
+/* trending ------------------------------------------------------------ */
+
+.intel-geo-wrap { display: flex; align-items: center; gap: 8px; font-size: 10.5px; color: var(--dim); }
+.intel-geo-wrap select { width: auto; }
+.intel-trend-head { display: flex; align-items: baseline; gap: 8px; }
+.intel-trend-head .intel-link { flex: 1; font-weight: 500; }
+.intel-rank { color: var(--dim); font-size: 10px; min-width: 16px; }
+.intel-traffic { font-size: 9.5px; font-weight: 500; color: var(--hud); white-space: nowrap; }
+.intel-sub { margin: 3px 0 0 24px; padding: 0; list-style: none; }
+.intel-sub li { font-size: 10.5px; margin-top: 2px; }
+.intel-sub .intel-link { color: var(--dim); }
+
+@media (max-width: 1100px) {
+  body.intel-open #alerts { left: calc(282px + var(--intel-w)); }
+}
+@media (max-width: 760px) {
+  /* No room for two panels side by side: the intel panel covers the screen. */
+  #intel { width: 100vw; z-index: 24; }
+  .intel-resize { display: none; }
+  body.intel-open #sidebar { left: 0; }
+  body.intel-open #alerts { left: 12px; }
+}

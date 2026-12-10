@@ -50,11 +50,9 @@ function assertInert(html) {
 }
 
 describe('ShodanLayer', () => {
-  // A Shodan search is answered cell by cell, so these tests use a view that
-  // is a single 0.25 deg grid cell: one request, and totals that are the
-  // cell's own rather than a sum over several. Multi-cell views are exercised
-  // explicitly in the coverage and pan tests below.
-  const ctx = (bbox = '35.05,-99.95,35.2,-99.8') => ({ bbox, onStatus() {} });
+  // A Shodan search is the view itself. The default view holds the fixture's
+  // sample hosts, just north-east of HOME.
+  const ctx = (bbox = '34.95,-100.05,35.05,-99.95') => ({ bbox, onStatus() {} });
   // Most tests read the layer before any port lookup lands; the lookups have
   // their own tests below.
   const quiet = (l) => { l.lookupsOn = false; return l; };
@@ -71,7 +69,7 @@ describe('ShodanLayer', () => {
     await l.refresh(ctx());
     assert.equal(l.status, 'ok', l.error);
     assert.equal(l.count, 2);
-    assert.equal(l.total, 3);
+    assert.equal(l.total, 125591, 'services in view, from the free count endpoint');
     assert.equal(l.vulnerable, 1);
     assert.equal(l.complete, true);
     const colours = ents(l).map((e) => e.point.outlineColor.css).sort();
@@ -229,27 +227,33 @@ describe('ShodanLayer', () => {
     assert.equal(l.lookupQueue.length, 2, 'waiting, not dropped');
   });
 
-  // A cell is the unit of coverage: once bought it is covered at every zoom
-  // inside it (re-asking would only re-charge for the same sample), while a
-  // cell that was never fetched is not.
-  test('a bought cell stays covered at every zoom inside it; new ground is not', async () => {
+  // A sampled answer covers its own view and views not much smaller; zoom
+  // well in and the smaller ground is asked about. New ground is never covered.
+  test('a sampled view covers zooms to a quarter of its area, not further in', async () => {
     s.mock.on('/shodan/host/search', ({ params }) => {
       const page = Number(params.get('page') || 1);
       return json({ total: 5000, matches: Array.from({ length: 100 }, (_, i) => ({
-        ip_str: `10.${page}.0.${i}`, port: 80, data: '', location: { latitude: 35.1, longitude: -99.9 } })) });
+        ip_str: `10.${page}.0.${i}`, port: 80, data: '', location: { latitude: 35, longitude: -100 } })) });
     });
     const l = on(quiet(new L.ShodanLayer(viewer)));
-    // One cell: 35.0..35.25 x -100.0..-99.75.
-    await l.refresh(ctx('35.05,-99.95,35.2,-99.8'));
-    assert.equal(l.complete, false, 'only the first pages of a busy cell');
-    assert.equal(l.isCovered('35.05,-99.95,35.2,-99.8'), true, 'the same view');
-    assert.equal(l.isCovered('35.11,-99.89,35.13,-99.87'), true, 'zoomed in, still the bought cell');
-    assert.equal(l.isCovered('35.3,-99.9,35.4,-99.8'), false, 'a neighbouring cell was never fetched');
+    await l.refresh(ctx('34.9,-100.1,35.1,-99.9'));
+    assert.equal(l.complete, false, 'only the first pages of a busy view');
+    assert.equal(l.isCovered('34.9,-100.1,35.1,-99.9'), true, 'the same view');
+    assert.equal(l.isCovered('34.94,-100.06,35.06,-99.94'), true, 'a third of its area');
+    assert.equal(l.isCovered('34.99,-100.01,35.01,-99.99'), false, 'zoomed well in');
+    assert.equal(l.isCovered('35.3,-99.9,35.4,-99.8'), false, 'ground never asked about');
   });
 
-  // The feature: panning sideways fetches only the newly exposed cells and
-  // keeps everything already drawn.
-  test('a lateral pan fetches only the new cells and retains the old', async () => {
+  test('a complete answer covers every zoom inside it', async () => {
+    const l = on(quiet(new L.ShodanLayer(viewer)));
+    await l.refresh(ctx('34.9,-100.1,35.1,-99.9'));
+    assert.equal(l.complete, true);
+    assert.equal(l.isCovered('34.995,-100.005,35.005,-99.995'), true);
+  });
+
+  // The feature: a pan asks about the new view, the server buys only the
+  // ground not already held, and everything already drawn stays drawn.
+  test('a lateral pan buys only the newly exposed strip and keeps the old', async () => {
     s.mock.on('/shodan/host/search', ({ params }) => {
       const m = params.get('query').match(/geo:"(-?[\d.]+),(-?[\d.]+),(-?[\d.]+),(-?[\d.]+)"/);
       const [n, w, so, e] = m.slice(1).map(Number);
@@ -258,16 +262,21 @@ describe('ShodanLayer', () => {
       return json({ total: 1, matches: [{ ip_str: `10.0.${Math.round((lon + 180) * 100)}.${Math.round((lat + 90) * 100)}`,
         port: 80, data: '', location: { latitude: lat, longitude: lon } }] });
     });
+    const geo = () => s.mock.callsTo('/shodan/host/search')
+      .map((c) => /geo:"([^"]+)"/.exec(new URL(c.url).searchParams.get('query'))[1]);
     const l = on(quiet(new L.ShodanLayer(viewer)));
-    // View A: two cells, -100.0..-99.75 and -99.75..-99.5.
-    await l.refresh(ctx('35.05,-99.95,35.2,-99.55'));
-    const afterA = s.mock.callsTo('/shodan/host/search').length;
-    assert.equal(afterA, 2, 'two cells bought');
-    assert.equal(l.store.size, 2, 'two machines drawn');
-    // View B: pan east one cell — shares -99.75..-99.5, adds -99.5..-99.25.
-    await l.refresh(ctx('35.05,-99.7,35.2,-99.3'));
-    assert.equal(s.mock.callsTo('/shodan/host/search').length, afterA + 1, 'only the new cell is bought');
-    assert.equal(l.store.size, 3, 'the old cell is still drawn alongside the new');
+    await l.refresh(ctx('35.0,-100.0,35.1,-99.8'));
+    assert.deepEqual(geo(), ['35.1000,-100.0000,35.0000,-99.8000'], 'the view, exactly');
+    assert.equal(l.store.size, 1);
+    // East by 0.1: shares -99.9..-99.8, adds -99.8..-99.7.
+    assert.equal(l.isCovered('35.0,-99.9,35.1,-99.7'), false);
+    assert.deepEqual(l.uncovered('35.0,-99.9,35.1,-99.7'), [{ south: 35, west: -99.8, north: 35.1, east: -99.7 }]);
+    await l.refresh(ctx('35.0,-99.9,35.1,-99.7'));
+    assert.deepEqual(geo().slice(1), ['35.1000,-99.8000,35.0000,-99.7000'], 'only the new strip is bought');
+    assert.equal(l.store.size, 2, 'the first view\'s machine is still drawn alongside the new');
+    // Back over ground now held: no request at all.
+    await l.refresh(ctx('35.02,-99.95,35.08,-99.75'));
+    assert.equal(geo().length, 2);
   });
 
   test('above 45 km: no search and no port lookups; below: both resume', async () => {
@@ -291,17 +300,34 @@ describe('ShodanLayer', () => {
     l.setEnabled(false);
   });
 
+  test('a view is trimmed to the widest span around its middle', () => {
+    const l = new L.ShodanLayer(viewer);
+    assert.equal(l.viewBox('35.02,-99.98,35.08,-99.92').key, '35.02,-99.98,35.08,-99.92');
+    assert.equal(l.viewBox('34,-101,36,-99').key, '34.6,-100.4,35.4,-99.6', '0.8 deg by default');
+    l.maxDeg = 0.4;   // the server's value, as the app sets it from /api/config
+    assert.equal(l.viewBox('34,-101,36,-99').key, '34.8,-100.2,35.2,-99.8');
+  });
+
+  test('subtractBoxes: the leftover ground as rectangles, slivers dropped', () => {
+    const view = { south: 0, west: 0, north: 1, east: 1 };
+    assert.deepEqual(L.subtractBoxes(view, []), [view]);
+    assert.deepEqual(L.subtractBoxes(view, [{ south: -1, west: -1, north: 2, east: 2 }]), []);
+    // A corner held: an L, as the strip above and the part beside it.
+    assert.deepEqual(L.subtractBoxes(view, [{ south: 0, west: 0, north: 0.5, east: 0.5 }]), [
+      { south: 0.5, west: 0, north: 1, east: 1 },
+      { south: 0, west: 0.5, north: 0.5, east: 1 },
+    ]);
+    // A hole in the middle: four pieces around it.
+    assert.equal(L.subtractBoxes(view, [{ south: 0.4, west: 0.4, north: 0.6, east: 0.6 }]).length, 4);
+    // A strip thinner than minDeg is not worth asking about.
+    assert.deepEqual(L.subtractBoxes(view, [{ south: 0, west: 0, north: 0.995, east: 1 }], 0.01), []);
+  });
+
   test('the limit is 45 km, its own and not the FETCH ceiling', () => {
     assert.equal(L.SHODAN_MAX_ALTITUDE_M, 45_000);
     assert.equal(new L.ShodanLayer(viewer).maxAltitudeM, 45_000);
   });
 
-  test('a complete answer covers every zoom inside its cell', async () => {
-    const l = on(quiet(new L.ShodanLayer(viewer)));
-    await l.refresh(ctx('34.9,-100.1,35.1,-99.9'));
-    assert.equal(l.complete, true);
-    assert.equal(l.isCovered('34.995,-100.005,35.005,-99.995'), true);
-  });
 });
 
 describe('enrichHost', () => {
@@ -772,8 +798,21 @@ describe('WebcamLayer', () => {
     const l = on(new L.WebcamLayer(viewer));
     await l.refresh(ctx('34.9,-100.1,35.1,-99.9'));
     assert.equal(l.status, 'ok', l.error);
-    assert.deepEqual(l.bySource, { windy: 2, nycdot: 1, openwebcamdb: 1, alertca: 2, ytlive: 3, agency: 6 },
-      'the regional agency sources draw nothing outside their areas; the OSIRIS stand-in covers this one');
+    assert.deepEqual(l.bySource, { windy: 2, nycdot: 1, openwebcamdb: 1, alertca: 2, ytlive: 3, usgs: 1, phenocam: 1, agency: 6 },
+      'the regional agency sources draw nothing outside their areas; the OSIRIS stand-in, USGS and PhenoCam cover this one');
+  });
+
+  test('a credited camera shows its publisher, credit line and licence link, escaped', () => {
+    const l = new L.WebcamLayer(viewer);
+    const d = l.detail({ source: 'usgs', title: 'Creek', lat: 35, lon: -100, publisher: 'U.S. Geological Survey',
+      credit: 'Credit: <b>U.S.</b> Geological Survey', licence: { name: 'Public domain', url: 'https://www.usgs.gov/x' } });
+    assert.ok(d.html.includes('U.S. Geological Survey'));
+    assert.ok(d.html.includes('Credit: &lt;b&gt;U.S.&lt;/b&gt; Geological Survey'));
+    assert.ok(d.html.includes('href="https://www.usgs.gov/x"'));
+    const bad = l.detail({ source: 'usgs', title: 'x', lat: 35, lon: -100, credit: 'c', licence: { name: 'L', url: 'javascript:alert(1)' } });
+    assert.ok(!bad.html.includes('javascript:'));
+    assert.ok(bad.html.includes('(L)'));
+    assertInert(bad.html);
   });
 
   test('HLS plays through hls.js with the still as poster; a dead stream falls back to the still', async () => {
@@ -814,6 +853,54 @@ describe('WebcamLayer', () => {
       assert.ok(r2.querySelector('[data-slot="camstage"]').children.some((c) => c.tagName === 'IMG'), 'no MSE: the still');
       l.stopLive();
     } finally { delete globalThis.Hls; }
+  });
+
+  test('HLS goes to hls.js even where the native player claims it (Chrome), and a stream that never starts gives way to the still', async () => {
+    const made = [];
+    class FakeHls {
+      static isSupported() { return true; }
+      static Events = { MANIFEST_PARSED: 'parsed', ERROR: 'error' };
+      constructor() { this.handlers = {}; made.push(this); }
+      on(ev, fn) { this.handlers[ev] = fn; }
+      loadSource(u) { this.src = u; }
+      attachMedia(v) { this.media = v; }
+      destroy() { this.destroyed = true; }
+    }
+    globalThis.Hls = FakeHls;
+    const proto = FakeElement.prototype;
+    const hadCpt = Object.hasOwn(proto, 'canPlayType');
+    proto.canPlayType = () => 'maybe';
+    try {
+      const l = new L.WebcamLayer(viewer);
+      const root = new FakeElement('div');
+      const rec = { source: 'caltrans', title: 'I-280', image: 'https://cwwp2.dot.ca.gov/y.jpg',
+        hls: 'https://wzmedia.dot.ca.gov/D4/S280_at_John_Daly_Bl.stream/playlist.m3u8' };
+      await l.enrich(rec, root);
+      await new Promise((r) => setTimeout(r, 0));
+      const stage = root.querySelector('[data-slot="camstage"]');
+      const v = stage.children[0];
+      assert.equal(v.tagName, 'VIDEO');
+      assert.ok(!v.src, 'the native player is not handed the stream');
+      assert.equal(made[0]?.src, rec.hls, 'hls.js is');
+      v.onplaying();
+      assert.equal(stage.children[1].textContent, 'live video');
+
+      // No error and no picture: the watchdog shows the still.
+      l.stopLive();
+      const r2 = new FakeElement('div');
+      await l.enrich(rec, r2);
+      await new Promise((r) => setTimeout(r, 0));
+      assert.ok(l.liveWatchdog, 'a start deadline is set');
+      l.liveWatchdog._onTimeout(); // run the deadline now rather than waiting 15 s
+      const fired = r2.querySelector('[data-slot="camstage"]').children;
+      assert.ok(fired.some((c) => c.tagName === 'IMG' && c.className === 'cam-live'), 'the refreshed still instead');
+      assert.equal(made[1].destroyed, true, 'the stuck stream stops downloading');
+      l.stopLive();
+      assert.equal(l.liveWatchdog, null, 'closing the panel cancels the deadline');
+    } finally {
+      delete globalThis.Hls;
+      if (!hadCpt) delete proto.canPlayType;
+    }
   });
 
   test('every camera links its source, and its feed where that is a different address', () => {

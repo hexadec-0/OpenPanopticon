@@ -8,6 +8,13 @@ const { TEST_KEYS } = require('../helpers/fixtures.cjs');
 const { json, text, status } = require('../helpers/responses.cjs');
 
 const BBOX = '34.95,-100.05,35.05,-99.95';
+// A Shodan view around HOME, where the fixture's sample hosts sit.
+const SHODAN_BBOX = BBOX;
+// The view as Shodan's 4-value geo box: north,west,south,east.
+const geoOf = (q) => /geo:"([^"]+)"/.exec(q)?.[1];
+const searchBoxes = () => s.mock.callsTo('/shodan/host/search')
+  .filter((c) => (new URL(c.url).searchParams.get('page') || '1') === '1')
+  .map((c) => geoOf(new URL(c.url).searchParams.get('query')));
 
 let s;
 before(async () => { s = await startServer({ env: TEST_KEYS }); });
@@ -20,12 +27,12 @@ beforeEach(async () => {
 });
 
 describe('/api/shodan', () => {
-  test('returns geolocated hosts for the cell, with categories and CVEs', async () => {
-    const r = await s.api('/api/shodan', { bbox: BBOX, preset: 'all' });
+  test('returns geolocated hosts for the view, with categories and CVEs', async () => {
+    const r = await s.api('/api/shodan', { bbox: SHODAN_BBOX, preset: 'all' });
     assert.equal(r.status, 200);
     const d = r.json();
     assert.equal(d.returned, 2, 'the host without a location is dropped');
-    assert.equal(d.total, 3);
+    assert.equal(d.total, 125591, 'the view\'s own count, from the count endpoint');
     assert.equal(d.vulnerable, 1);
     assert.deepEqual(d.byCategory, { web: 1, ics: 1 });
     const web = d.matches.find((m) => m.port === 443);
@@ -33,22 +40,23 @@ describe('/api/shodan', () => {
     assert.deepEqual(web.hostnames, ['host.example']);
     assert.equal(web.city, 'Testville');
     assert.equal(d.matches.find((m) => m.port === 502).country, 'TL');
-    assert.equal(d.cellDeg, 0.25);
-    assert.deepEqual(d.queried, { south: 34.75, west: -100.25, north: 35.25, east: -99.75 });
+    assert.deepEqual(d.queried, { south: 34.95, west: -100.05, north: 35.05, east: -99.95 }, 'the view itself');
+    assert.equal(d.bought, 1);
+    assert.equal(d.held, 0);
   });
 
   test('queries Shodan by bounding box, with the key, minified', async () => {
-    await s.api('/api/shodan', { bbox: BBOX, preset: 'all' });
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX, preset: 'all' });
     const call = s.mock.callsTo('/shodan/host/search')[0];
     const u = new URL(call.url);
     assert.equal(u.searchParams.get('key'), TEST_KEYS.SHODAN_API_KEY);
     assert.equal(u.searchParams.get('minify'), 'true');
-    // The snapped cell as Shodan's 4-value geo box: north,west,south,east.
-    assert.equal(u.searchParams.get('query'), 'geo:"35.2500,-100.2500,34.7500,-99.7500"');
+    // The view as Shodan's 4-value geo box: north,west,south,east.
+    assert.equal(u.searchParams.get('query'), 'geo:"35.0500,-100.0500,34.9500,-99.9500"');
   });
 
   test('a named preset adds its filter; an unknown one falls back to "all"', async () => {
-    const ics = (await s.api('/api/shodan', { bbox: BBOX, preset: 'ics' })).json();
+    const ics = (await s.api('/api/shodan', { bbox: SHODAN_BBOX, preset: 'ics' })).json();
     assert.match(ics.query, /^tag:ics geo:/);
     assert.equal(ics.note, s.mod.SHODAN_PRESETS.ics.note);
     const unknown = (await s.api('/api/shodan', { bbox: '40,-80,40.1,-79.9', preset: 'bogus' })).json();
@@ -56,26 +64,78 @@ describe('/api/shodan', () => {
   });
 
   test('a repeat view costs no credit (memory), nor after a restart (disk)', async () => {
-    await s.api('/api/shodan', { bbox: BBOX });
-    await s.api('/api/shodan', { bbox: BBOX });
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
     assert.equal(s.mock.callsTo('/shodan/host/search').length, 1);
     s.mod.cache.clear();
-    await s.api('/api/shodan', { bbox: BBOX });
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
     assert.equal(s.mock.callsTo('/shodan/host/search').length, 1);
   });
 
-  // Regression: a view inside a box already paid for snapped to a smaller box
-  // and was charged again. Bought boxes are now indexed and reused.
-  test('a nearby view inside an already-bought cell reuses it', async () => {
-    await s.api('/api/shodan', { bbox: BBOX });
+  test('a view inside one already bought is answered from it', async () => {
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
     const before = s.mock.callsTo('/shodan/host/search').length;
-    const d = (await s.api('/api/shodan', { bbox: '35.06,-99.94,35.1,-99.9' })).json();
+    const d = (await s.api('/api/shodan', { bbox: '34.98,-100.02,35.02,-99.98' })).json();
     assert.equal(s.mock.callsTo('/shodan/host/search').length, before);
-    assert.deepEqual(d.queried, { south: 34.75, west: -100.25, north: 35.25, east: -99.75 });
+    assert.deepEqual(d.queried, { south: 34.98, west: -100.02, north: 35.02, east: -99.98 });
+    assert.equal(d.bought, 0);
+    assert.equal(d.held, 1);
+    assert.equal(d.returned, 2);
+  });
+
+  test('a pan buys only the ground not already held', async () => {
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
+    // East by 0.07 degrees: the strip -99.95..-99.88 is new.
+    const d = (await s.api('/api/shodan', { bbox: '34.95,-99.98,35.05,-99.88' })).json();
+    assert.deepEqual(searchBoxes(), ['35.0500,-100.0500,34.9500,-99.9500', '35.0500,-99.9500,34.9500,-99.8800']);
+    assert.equal(d.bought, 1);
+    assert.equal(d.held, 1);
+  });
+
+  test('a diagonal pan buys the leftover L as two rectangles', async () => {
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
+    await s.api('/api/shodan', { bbox: '34.98,-99.98,35.08,-99.88' });
+    // Largest first: the part to the right, then the strip above, full width.
+    assert.deepEqual(searchBoxes().slice(1), [
+      '35.0500,-99.9500,34.9800,-99.8800',
+      '35.0800,-99.9800,35.0500,-99.8800',
+    ]);
+  });
+
+  test('a sliver along ground already held is not bought', async () => {
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
+    const d = (await s.api('/api/shodan', { bbox: '34.95,-100.05,35.055,-99.95' })).json();
+    assert.equal(searchBoxes().length, 1, 'a 0.005 degree strip is not worth a credit');
+    assert.equal(d.bought, 0);
+  });
+
+  test('hosts held from an earlier view are returned only where they are in view', async () => {
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
+    // South of the hosts, overlapping the bought view.
+    const d = (await s.api('/api/shodan', { bbox: '34.9,-100.04,34.99,-99.96' })).json();
+    assert.equal(d.held, 1);
+    assert.equal(d.returned, 0);
+  });
+
+  test('many slivers are bought as one rectangle around them', async () => {
+    // Four small views at the corners of a larger one, then the larger one.
+    for (const b of ['34.95,-100.05,34.97,-100.03', '35.03,-100.05,35.05,-100.03',
+      '34.95,-99.97,34.97,-99.95', '35.03,-99.97,35.05,-99.95', '34.99,-100.01,35.01,-99.99']) {
+      await s.api('/api/shodan', { bbox: b });
+    }
+    const d = (await s.api('/api/shodan', { bbox: SHODAN_BBOX })).json();
+    assert.equal(d.bought, 1);
+    assert.equal(searchBoxes().at(-1), '35.0500,-100.0500,34.9500,-99.9500');
+  });
+
+  test('a view wider than SHODAN_MAX_DEG keeps its middle', async () => {
+    const d = (await s.api('/api/shodan', { bbox: '33,-102,37,-98' })).json();
+    assert.equal(s.mod.SHODAN_MAX_DEG, 0.8);
+    assert.deepEqual(d.queried, { south: 34.6, west: -100.4, north: 35.4, east: -99.6 });
   });
 
   test('the bought-box index survives a restart', async () => {
-    await s.api('/api/shodan', { bbox: BBOX });
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
     const fs = require('node:fs');
     const t = await startServer({ env: TEST_KEYS });
     try {
@@ -83,37 +143,37 @@ describe('/api/shodan', () => {
       for (const f of fs.readdirSync(s.mod.DISK_CACHE_DIR)) {
         fs.copyFileSync(`${s.mod.DISK_CACHE_DIR}/${f}`, `${t.mod.DISK_CACHE_DIR}/${f}`);
       }
-      const d = (await t.api('/api/shodan', { bbox: '35.06,-99.94,35.1,-99.9' })).json();
+      const d = (await t.api('/api/shodan', { bbox: '34.98,-100.02,35.02,-99.98' })).json();
       assert.equal(t.mock.callsTo('/shodan/host/search').length, 0, 'no credit spent after the restart');
       assert.equal(d.returned, 2);
     } finally { await t.close(); }
   });
 
   test('a box bought under one filter is not reused for another', async () => {
-    await s.api('/api/shodan', { bbox: BBOX, preset: 'all' });
-    await s.api('/api/shodan', { bbox: '35.06,-99.94,35.1,-99.9', preset: 'ics' });
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX, preset: 'all' });
+    await s.api('/api/shodan', { bbox: '34.98,-100.02,35.02,-99.98', preset: 'ics' });
     assert.equal(s.mock.callsTo('/shodan/host/search').length, 2);
   });
 
-  test('the smallest covering box wins, and an expired answer is not reused', async () => {
+  test('a covering box is reused, and an expired answer is not', async () => {
     await s.api('/api/shodan', { bbox: '34.6,-100.4,35.4,-99.6' });     // a wide box
-    await s.api('/api/shodan', { bbox: BBOX });                          // inside it: reused
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });                          // inside it: reused
     assert.equal(s.mock.callsTo('/shodan/host/search').length, 1);
     s.mod.cache.clear();
     await s.mod.clearDiskCache();                                        // answers gone
-    await s.api('/api/shodan', { bbox: BBOX });
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
     assert.equal(s.mock.callsTo('/shodan/host/search').length, 2, 'refetched rather than trusting the index');
   });
 
   test('fresh=1 (SYNC) refetches', async () => {
-    await s.api('/api/shodan', { bbox: BBOX });
-    await s.api('/api/shodan', { bbox: BBOX, fresh: 1 });
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX, fresh: 1 });
     assert.equal(s.mock.callsTo('/shodan/host/search').length, 2);
   });
 
   test('refuses to spend below the credit reserve, and spends nothing', async () => {
     s.mock.on('/api-info', () => json({ query_credits: 3 }));
-    const r = await s.api('/api/shodan', { bbox: BBOX });
+    const r = await s.api('/api/shodan', { bbox: SHODAN_BBOX });
     assert.equal(r.status, 429);
     assert.match(r.json().error, /credits are down to 3/);
     assert.equal(s.mock.callsTo('/shodan/host/search').length, 0);
@@ -121,12 +181,12 @@ describe('/api/shodan', () => {
 
   test('if the credit check itself fails, the query goes ahead', async () => {
     s.mock.fail('/api-info', 500);
-    assert.equal((await s.api('/api/shodan', { bbox: BBOX })).status, 200);
+    assert.equal((await s.api('/api/shodan', { bbox: SHODAN_BBOX })).status, 200);
   });
 
   test('upstream errors are passed on with their status and reason', async () => {
     s.mock.on('/shodan/host/search', () => json({ error: 'Invalid API key' }, { status: 401 }));
-    const r = await s.api('/api/shodan', { bbox: BBOX });
+    const r = await s.api('/api/shodan', { bbox: SHODAN_BBOX });
     assert.equal(r.status, 401);
     assert.equal(r.json().error, 'Shodan returned HTTP 401: Invalid API key');
     assert.equal(r.json().source, '/api/shodan');
@@ -140,7 +200,7 @@ describe('/api/shodan', () => {
   test('without a key: 412 and no upstream call', async () => {
     const t = await startServer();
     try {
-      const r = await t.api('/api/shodan', { bbox: BBOX });
+      const r = await t.api('/api/shodan', { bbox: SHODAN_BBOX });
       assert.equal(r.status, 412);
       assert.match(r.json().error, /SHODAN_API_KEY/);
       assert.equal(t.mock.calls.length, 0);
@@ -172,18 +232,18 @@ describe('/api/shodan paging, reuse and area totals', () => {
 
   test('a new area buys up to SHODAN_PAGES pages and says it is a sample', async () => {
     s.mock.on('/shodan/host/search', paged(1000));
-    const d = (await s.api('/api/shodan', { bbox: BBOX })).json();
+    const d = (await s.api('/api/shodan', { bbox: SHODAN_BBOX })).json();
     assert.equal(s.mod.SHODAN_PAGES, 3);
     assert.deepEqual(pagesAsked(), ['1', '2', '3']);
     assert.equal(d.returned, 300);
     assert.equal(d.pages, 3);
     assert.equal(d.complete, false);
-    assert.equal(d.total, 1000);
+    assert.equal(d.total, d.area.total, 'the view\'s own count');
   });
 
   test('paging stops once every match is held', async () => {
     s.mock.on('/shodan/host/search', paged(150));
-    const d = (await s.api('/api/shodan', { bbox: BBOX })).json();
+    const d = (await s.api('/api/shodan', { bbox: SHODAN_BBOX })).json();
     assert.deepEqual(pagesAsked(), ['1', '2']);
     assert.equal(d.returned, 150);
     assert.equal(d.complete, true);
@@ -194,7 +254,7 @@ describe('/api/shodan paging, reuse and area totals', () => {
     s.mock.on('/shodan/host/search', paged(1000));
     s.mock.on((url) => url.pathname === '/shodan/host/search' && url.searchParams.get('page') === '2',
       () => json({ error: 'busy' }, { status: 503 }));
-    const r = await s.api('/api/shodan', { bbox: BBOX });
+    const r = await s.api('/api/shodan', { bbox: SHODAN_BBOX });
     assert.equal(r.status, 200);
     const d = r.json();
     assert.equal(d.returned, 100);
@@ -204,9 +264,9 @@ describe('/api/shodan paging, reuse and area totals', () => {
 
   test('every page is cached: a repeat view buys nothing', async () => {
     s.mock.on('/shodan/host/search', paged(1000));
-    await s.api('/api/shodan', { bbox: BBOX });
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
     s.mod.cache.clear();
-    await s.api('/api/shodan', { bbox: BBOX });
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
     assert.equal(pagesAsked().length, 3);
   });
 
@@ -216,21 +276,29 @@ describe('/api/shodan paging, reuse and area totals', () => {
     s.mock.on('/shodan/host/search', paged(1000));
     await s.api('/api/shodan', { bbox: '34.6,-100.4,35.4,-99.6' });   // wide, sampled
     const before = pagesAsked().length;
-    const d = (await s.api('/api/shodan', { bbox: BBOX })).json();     // inside it
+    const d = (await s.api('/api/shodan', { bbox: SHODAN_BBOX })).json();     // inside it
     assert.ok(pagesAsked().length > before, 'the smaller view was asked about');
-    assert.deepEqual(d.queried, { south: 34.75, west: -100.25, north: 35.25, east: -99.75 });
+    assert.deepEqual(d.queried, { south: 34.95, west: -100.05, north: 35.05, east: -99.95 });
+  });
+
+  test('a sampled box still answers a view not much smaller than it', async () => {
+    s.mock.on('/shodan/host/search', paged(1000));
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
+    const before = pagesAsked().length;
+    await s.api('/api/shodan', { bbox: '34.96,-100.04,35.04,-99.96' });   // 64% of its area
+    assert.equal(pagesAsked().length, before);
   });
 
   test('a box whose answer was complete is still reused', async () => {
     s.mock.on('/shodan/host/search', paged(40));
     await s.api('/api/shodan', { bbox: '34.6,-100.4,35.4,-99.6' });
     const before = pagesAsked().length;
-    await s.api('/api/shodan', { bbox: BBOX });
+    await s.api('/api/shodan', { bbox: SHODAN_BBOX });
     assert.equal(pagesAsked().length, before);
   });
 
   test('area totals come from the count endpoint, by category from ports', async () => {
-    const d = (await s.api('/api/shodan', { bbox: BBOX })).json();
+    const d = (await s.api('/api/shodan', { bbox: SHODAN_BBOX })).json();
     assert.equal(d.area.total, 125591);
     assert.equal(d.area.byCategory.web, 10118 + 9928);
     assert.equal(d.area.byCategory.remote, 5099);
@@ -245,9 +313,72 @@ describe('/api/shodan paging, reuse and area totals', () => {
 
   test('a failed count leaves the answer without totals, not failed', async () => {
     s.mock.fail('/shodan/host/count', 500);
-    const r = await s.api('/api/shodan', { bbox: BBOX });
+    const r = await s.api('/api/shodan', { bbox: SHODAN_BBOX });
     assert.equal(r.status, 200);
     assert.equal(r.json().area, null);
+    assert.equal(r.json().total, 3, 'the search\'s own total stands in');
+  });
+});
+
+describe('/api/shodan daily budget', () => {
+  const pagedAll = (total) => ({ params }) => {
+    const page = Number(params.get('page') || 1);
+    const n = Math.max(0, Math.min(100, total - (page - 1) * 100));
+    return json({ total, matches: Array.from({ length: n }, (_, i) => ({
+      ip_str: `10.1.${page}.${i}`, port: 80, transport: 'tcp', data: '',
+      location: { latitude: 35, longitude: -100 },
+    })) });
+  };
+
+  test('spends at most SHODAN_DAILY_LIMIT credits a day, then refuses new ground', async () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-budget-'));
+    const env = { ...TEST_KEYS, SHODAN_DAILY_LIMIT: '2', OPENPANOPTICON_DATA_DIR: dir };
+    const t = await startServer({ env });
+    try {
+      t.mock.on('/shodan/host/search', pagedAll(1000));
+      const a = (await t.api('/api/shodan', { bbox: SHODAN_BBOX })).json();
+      assert.equal(t.mock.callsTo('/shodan/host/search').length, 2, 'two pages, then the day is spent');
+      assert.equal(a.returned, 200);
+      assert.match(a.partial, /budget of 2/);
+      const b = await t.api('/api/shodan', { bbox: '40,-80,40.1,-79.9' });
+      assert.equal(b.status, 429);
+      assert.match(b.json().error, /SHODAN_DAILY_LIMIT/);
+      assert.equal(t.mock.callsTo('/shodan/host/search').length, 2, 'nothing more spent');
+      // Ground already bought still answers.
+      assert.equal((await t.api('/api/shodan', { bbox: SHODAN_BBOX })).status, 200);
+      const c = (await t.api('/api/shodan/credits')).json();
+      assert.deepEqual(c.daily, { limit: 2, spent: 2 });
+    } finally { await t.close(); }
+    // A restart on the same day does not hand out a fresh allowance.
+    const u = await startServer({ env });
+    try {
+      assert.equal((await u.api('/api/shodan', { bbox: '40,-80,40.1,-79.9' })).status, 429);
+      assert.equal(u.mock.callsTo('/shodan/host/search').length, 0);
+    } finally { await u.close(); }
+  });
+
+  test('a failed search gives its credit back; a new day starts from zero', async () => {
+    const t = await startServer({ env: { ...TEST_KEYS, SHODAN_DAILY_LIMIT: '1' } });
+    try {
+      t.mock.on('/shodan/host/search', () => json({ error: 'busy' }, { status: 503 }));
+      assert.equal((await t.api('/api/shodan', { bbox: SHODAN_BBOX })).status, 503);
+      assert.equal(t.mod.shodanSpend.n, 0, 'an upstream failure is not counted');
+      t.mock.on('/shodan/host/search', pagedAll(5));
+      assert.equal((await t.api('/api/shodan', { bbox: SHODAN_BBOX })).status, 200);
+      assert.equal(t.mod.shodanSpend.n, 1);
+      t.mod.shodanSpend.day = '2000-01-01';   // as if yesterday
+      assert.equal((await t.api('/api/shodan', { bbox: '40,-80,40.1,-79.9' })).status, 200);
+      assert.equal(t.mod.shodanSpend.n, 1);
+    } finally { await t.close(); }
+  });
+
+  test('0 turns the limit off', async () => {
+    assert.equal(s.mod.SHODAN_DAILY_LIMIT, 0);   // the test harness default
+    const c = (await s.api('/api/shodan/credits')).json();
+    assert.deepEqual(c.daily, { limit: 0, spent: 0 });
   });
 });
 
@@ -559,9 +690,9 @@ describe('Shodan request spacing', () => {
     s.mock.on('/api-info', () => { times.push(Date.now()); return json({ query_credits: 100 }); });
     s.mock.on('/shodan/host/search', () => { times.push(Date.now()); return json({ matches: [], total: 0 }); });
     try {
-      // Two different cells at once: both need a credit check and a search.
+      // Two different views at once: both need a credit check and a search.
       const [a, b] = await Promise.all([
-        s.api('/api/shodan', { bbox: BBOX }),
+        s.api('/api/shodan', { bbox: SHODAN_BBOX }),
         s.api('/api/shodan', { bbox: '40.1,-80.2,40.2,-80.1' }),
       ]);
       assert.equal(a.status, 200);

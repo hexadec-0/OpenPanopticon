@@ -18,7 +18,11 @@ on a Cesium globe. `npm start` runs it on http://127.0.0.1:8420.
   `/api/settings` takes new keys from the settings menu and writes them to
   `.env`; it reports whether each is set and must never return a value.
 - Cache keys must use snapped grid cells: `viewCell(b, kind)` with a
-  `VIEW_CELL_DEG` entry, never the raw bbox.
+  `VIEW_CELL_DEG` entry, never the raw bbox. Shodan is the exception: each
+  search is the view itself (or the part of it not already held), its
+  bought boxes are kept in `shodanIndex()`, and `subtractBoxes()` works out
+  what is left to buy. That index, not the key, is what stops a view being
+  paid for twice.
 - Cache lifetimes come from `RETAIN['section.key']`, read from `cache.conf`
   (`CACHE_SCHEMA` holds the defaults). Pick a key of the right class: an
   inventory of fixed things (`overpass.infrastructure`, `shodan.hosts`,

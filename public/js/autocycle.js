@@ -125,6 +125,34 @@ export class AutoCycle {
   }
 
   /**
+   * Right edge of the panels down the left side (the intel panel and the
+   * sensor panel beside it) in canvas coordinates; 0 when neither is open.
+   * Taken from where each sits when open (offsetLeft and offsetWidth ignore
+   * the slide-out transform), like the detail pane. With the UI hidden (H)
+   * nothing covers the globe.
+   */
+  leftPanesRight() {
+    const body = document.body;
+    if (body?.classList?.contains('chrome-hidden')) return 0;
+    const canvas = this.app.viewer.scene.canvas;
+    const canvasLeft = canvas.getBoundingClientRect().left;
+    let right = 0;
+    const cover = (id, open) => {
+      if (!open) return;
+      const pane = document.getElementById(id);
+      const width = pane?.offsetWidth;
+      if (!width || getComputedStyle(pane).display === 'none') return;
+      // On a narrow screen the sensor panel is a sheet along the bottom,
+      // not a column down the left.
+      if (pane.offsetHeight < canvas.clientHeight * 0.6) return;
+      right = Math.max(right, (pane.offsetLeft || 0) + width - canvasLeft);
+    };
+    cover('intel', body?.classList?.contains('intel-open'));
+    cover('sidebar', !body?.classList?.contains('sidebar-collapsed'));
+    return right;
+  }
+
+  /**
    * Everything selectable that is in front of the camera and inside the
    * viewport, shaped like the result of scene.pick() so it can go through
    * the same selection path as a click.
@@ -146,12 +174,14 @@ export class AutoCycle {
     // Use the pane's open footprint (offsetWidth ignores the slide-out
     // transform) so this holds whether it is open yet or not.
     const maxX = Math.min(w - EDGE_PX, this.rightPaneLeft() - EDGE_PX);
+    // Likewise the panels on the left, which stay open while it cycles.
+    const minX = Math.max(EDGE_PX, this.leftPanesRight() + EDGE_PX);
 
     const inView = (p) => {
       if (!p) return false;
       if (occluder && !occluder.isPointVisible(p)) return false;   // far side of the globe
       const win = toWindow(scene, p);
-      return !!win && win.x >= EDGE_PX && win.x <= maxX
+      return !!win && win.x >= minX && win.x <= maxX
         && win.y >= EDGE_PX && win.y <= h - EDGE_PX;
     };
 

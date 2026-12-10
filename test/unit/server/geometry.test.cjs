@@ -80,6 +80,17 @@ describe('snapFixed', () => {
     assert.deepEqual(a, b);
   });
 
+  test('a cell given by its own corners snaps to itself, on a grid not exact in binary', () => {
+    for (const cell of [
+      { south: 35, west: -99.9, north: 35.1, east: -99.8 },
+      { south: -33.9, west: 151.2, north: -33.8, east: 151.3 },
+      { south: 0.3, west: 0.6, north: 0.4, east: 0.7 },
+    ]) {
+      const { step, trimmed, ...q } = S.snapFixed(cell, 0.1);
+      assert.deepEqual(q, cell);
+    }
+  });
+
   test('collapsed edges are widened to one cell', () => {
     const q = S.snapFixed({ south: 85, west: 180, north: 85, east: 180 }, 0.5);
     assert.ok(q.north > q.south);

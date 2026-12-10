@@ -390,7 +390,7 @@ describe('Space-Track fallback', () => {
 describe('the shared Overpass queue', () => {
   beforeEach(() => Object.assign(S.overpassGate, {
     chain: Promise.resolve(), lastStartedAt: 0, minGapMs: 0, cooldownUntil: 0, consecutive429: 0,
-    mirrors: new Map(), coolFactor: 0,
+    mirrors: new Map(), coolFactor: 0, probeAfterSuccess: false,
   }));
 
   const interpreterCalls = () => mock.calls.filter((c) => c.method === 'POST')
@@ -470,6 +470,36 @@ describe('the shared Overpass queue', () => {
     assert.equal(starts.length, 3);
     assert.ok(starts[1] - starts[0] >= 55, `gap ${starts[1] - starts[0]}`);
     assert.ok(starts[2] - starts[1] >= 55, `gap ${starts[2] - starts[1]}`);
+  });
+
+  test('after a success the mirror\'s own status decides when it is free again', async () => {
+    S.overpassGate.probeAfterSuccess = true;
+    S.overpassGate.coolFactor = 1000;   // the old guess would book minutes
+    mock.on('overpass-api.de/api/status', () => text('Rate limit: 2\n1 slots available now.\n'));
+    await S.overpassQuery('q1');
+    mock.calls.length = 0;
+    await S.overpassQuery('q2');
+    assert.deepEqual(interpreterCalls(), ['overpass-api.de'], 'the live mirror again, not the next one');
+  });
+
+  test('a mirror that keeps failing rests longer each time, and a live one is never skipped for it', async () => {
+    mock.on('overpass.private.coffee', () => status(502, 'Bad Gateway'));
+    mock.once('overpass-api.de/api/interpreter', () => status(500, 'x'));
+    await assert.rejects(S.overpassQuery('a'));
+    const dead = S.overpassGate.mirrors.get(S.OVERPASS_ENDPOINTS[1]);
+    const first = dead.freeAt - Date.now();
+    // Both benched; let both come back and fail coffee again.
+    for (const m of S.overpassGate.mirrors.values()) m.freeAt = 0;
+    S.overpassGate.cooldownUntil = 0;
+    mock.calls.length = 0;
+    const out = await S.overpassQuery('b');
+    assert.ok(Array.isArray(out.elements));
+    assert.deepEqual(interpreterCalls(), ['overpass-api.de'], 'live mirror asked first');
+    dead.freeAt = 0;
+    S.overpassGate.mirrors.get(S.OVERPASS_ENDPOINTS[0]).freeAt = Date.now() + 120_000;
+    await assert.rejects(S.overpassQuery('c'));
+    assert.ok(dead.freeAt - Date.now() > first + 10_000, 'second failure rests longer');
+    assert.equal(dead.downs, 2);
   });
 
   test('a failure does not jam the queue for the next caller', async () => {

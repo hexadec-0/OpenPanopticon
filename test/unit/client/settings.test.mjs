@@ -237,6 +237,22 @@ describe('apply', () => {
         { lat: 10.5, lon: -20, h: 4500, label: '10.5000, -20.0000', source: 'manual' });
     });
 
+    test('keeps a pinned heading and tilt, wrapping and clamping them', () => {
+      const h = tryHome({ lat: 1, lon: 1, heading: -30, pitch: -120, source: 'manual' });
+      assert.equal(h.heading, 330);
+      assert.equal(h.pitch, -90);
+      const g = tryHome({ lat: 1, lon: 1, heading: 'east', pitch: null, source: 'manual' });
+      assert.ok(!('heading' in g) && !('pitch' in g), 'junk is dropped, not turned into 0');
+    });
+
+    test('writes heading and tilt with the pin', () => {
+      const app = blankApp();
+      app.home = { lat: 1, lon: 2, h: 900, heading: 45, pitch: -30, label: 'x', source: 'manual' };
+      const out = Settings.collect(app).home;
+      assert.equal(out.heading, 45);
+      assert.equal(out.pitch, -30);
+    });
+
     test('caps an over-long label', () => {
       assert.equal(tryHome({ lat: 1, lon: 1, label: 'x'.repeat(200), source: 'manual' }).label.length, 80);
     });

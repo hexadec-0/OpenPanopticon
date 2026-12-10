@@ -17,7 +17,7 @@ describe('cache.conf', () => {
   test('defaults with no file', () => {
     S.loadCacheConf(path.join(dataDir, 'none.conf'));
     assert.equal(S.RETAIN['maps.tiles'], 30 * D);
-    assert.equal(S.RETAIN['shodan.hosts'], 30 * D);
+    assert.equal(S.RETAIN['shodan.hosts'], 60 * D);
     assert.equal(S.RETAIN['overpass.infrastructure'], 30 * D);
     assert.equal(S.RETAIN['current.events'], H);
     assert.equal(S.RETAIN['aircraft.trails'], 4 * 60_000);
@@ -55,7 +55,7 @@ describe('cache.conf', () => {
     fs.writeFileSync(conf, '[aircraft]\ntrails = 90d\n');
     S.loadCacheConf(conf);
     assert.equal(S.RETAIN['aircraft.trails'], 90 * D);
-    assert.equal(S.DISK_MAX_AGE, 30 * D);
+    assert.equal(S.DISK_MAX_AGE, 60 * D, 'the default Shodan retention, not the trails');
   });
 
   test('bad lines keep their default and are reported', () => {
@@ -64,7 +64,7 @@ describe('cache.conf', () => {
     assert.equal(r.problems.length, 3);
     assert.match(r.problems[0], /"forever" is not a duration/);
     assert.match(r.problems[1], /no setting called "shodan.credit"/);
-    assert.equal(S.RETAIN['shodan.hosts'], 30 * D);
+    assert.equal(S.RETAIN['shodan.hosts'], 60 * D);
     assert.equal(S.RETAIN['maps.tiles'], 30 * D);
   });
 

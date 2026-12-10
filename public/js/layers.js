@@ -885,19 +885,50 @@ const HOST_INFO_MAX = 5000;
  */
 export const SHODAN_MAX_ALTITUDE_M = 45_000;
 
-// How long Shodan results count as fetched and stay drawn: 30 days, the
+// How long Shodan results count as fetched and stay drawn: 60 days, the
 // server's default for cache.conf [shodan] hosts. Every miss spends a query
 // credit and Shodan rescans a host over days, so a month-old answer is still
 // worth keeping. The browser follows the server's actual setting at boot
 // (/api/config retention); this is the value without one.
-const SHODAN_RETENTION_MS = 30 * 24 * 60 * 60_000;
+const SHODAN_RETENTION_MS = 60 * 24 * 60 * 60_000;
 
-// The Shodan search grid, mirroring the server's SHODAN_CELL_DEG / SHODAN_MAX_DEG
-// env defaults. The view is covered one whole cell at a time: each cell is a
-// single cached server query, so a pan only buys the cells it newly exposes
-// and keeps everything already fetched. Keep these in step with the server.
-const SHODAN_CELL_DEG = 0.25;
-const SHODAN_MAX_DEG = 2;
+// How a Shodan search is sized, the server's defaults: a view no wider than
+// maxDeg, leftover ground thinner than minPieceDeg not bought, and a sampled
+// answer speaking for a view only while the view is at least sampleMinShare
+// of its area. The app replaces these with the server's own values at boot
+// (/api/config shodanView).
+const SHODAN_VIEW = { maxDeg: 0.8, minPieceDeg: 0.01, sampleMinShare: 0.25 };
+
+const boxArea = (b) => Math.max(0, b.north - b.south) * Math.max(0, b.east - b.west);
+const boxesOverlap = (a, b) => a.west < b.east && a.east > b.west && a.south < b.north && a.north > b.south;
+
+/**
+ * A box minus every box in `holes`, as rectangles, largest first; pieces
+ * thinner than minDeg are dropped. The same sum as the server's
+ * subtractBoxes(), so both agree on what is left to buy.
+ */
+export function subtractBoxes(box, holes, minDeg = 0) {
+  const r = (v) => Number(v.toFixed(4));
+  let pieces = [{ south: box.south, west: box.west, north: box.north, east: box.east }];
+  for (const h of holes) {
+    const next = [];
+    for (const p of pieces) {
+      if (!boxesOverlap(p, h)) { next.push(p); continue; }
+      if (h.north < p.north) next.push({ south: h.north, west: p.west, north: p.north, east: p.east });
+      if (h.south > p.south) next.push({ south: p.south, west: p.west, north: h.south, east: p.east });
+      const s = Math.max(p.south, h.south);
+      const n = Math.min(p.north, h.north);
+      if (h.west > p.west) next.push({ south: s, west: p.west, north: n, east: h.west });
+      if (h.east < p.east) next.push({ south: s, west: h.east, north: n, east: p.east });
+    }
+    pieces = next;
+  }
+  return pieces
+    .map((p) => ({ south: r(p.south), west: r(p.west), north: r(p.north), east: r(p.east) }))
+    .filter((p) => p.north - p.south >= minDeg - 1e-9 && p.east - p.west >= minDeg - 1e-9
+      && p.north > p.south && p.east > p.west)
+    .sort((a, b) => boxArea(b) - boxArea(a));
+}
 
 export class ShodanLayer extends Layer {
   constructor(viewer) {
@@ -906,7 +937,7 @@ export class ShodanLayer extends Layer {
     // SHODAN_MAX_ALTITUDE_M. `altitudeHeld` is set while the camera is above it.
     this.maxAltitudeM = SHODAN_MAX_ALTITUDE_M;
     this.altitudeHeld = false;
-    // Every miss spends a query credit. Held for 30 days (SHODAN_RETENTION_MS),
+    // Every miss spends a query credit. Held for 60 days (SHODAN_RETENTION_MS),
     // refreshed on demand with Shift+SYNC.
     this.coverageTtlMs = SHODAN_RETENTION_MS;
     this.cacheTtlMs = SHODAN_RETENTION_MS;
@@ -932,11 +963,12 @@ export class ShodanLayer extends Layer {
     this.radiusKm = null;
     this.partial = null;
     this.returned = 0;
-    // Free count-endpoint data per cell box, so a pan that retains a cell
-    // still counts it in the area legend without spending a credit to refetch.
-    this.cellArea = new Map();
-    // The grid to tile with; refreshed from each answer's cellDeg.
-    this.cellDeg = SHODAN_CELL_DEG;
+    // How a search is sized; set from the server's config at boot.
+    this.maxDeg = SHODAN_VIEW.maxDeg;
+    this.minPieceDeg = SHODAN_VIEW.minPieceDeg;
+    this.sampleMinShare = SHODAN_VIEW.sampleMinShare;
+    // Every view answered is kept as covered ground for the retention period.
+    this.coverMax = 3000;
 
     // Every port on each machine, looked up one address at a time. Host
     // lookups spend no query credit, but Shodan takes about one request a
@@ -994,147 +1026,81 @@ export class ShodanLayer extends Layer {
     return super.refresh(ctx, opts);
   }
 
-  // The server snaps to a fixed SHODAN_CELL_DEG grid, so the grid is the unit
-  // of work: the view is covered cell by cell, each cell is one cached query,
-  // and a pan only fetches the cells it newly exposes. Cells already fetched
-  // stay drawn (the accumulating store) and keep their free area counts in
-  // this.cellArea, so panning never re-pays for ground already in hand.
-  //
-  // Cells are axis-aligned to multiples of SHODAN_CELL_DEG from 0, matching
-  // the server's snapFixed, so a single-cell bbox round-trips to exactly one
-  // query capped at the SHODAN_PAGES env (the first 3 pages / 300 results).
-  // The span is trimmed to SHODAN_MAX_DEG so one gesture can never fan out
-  // into an unbounded number of credit-spending cells.
-  cellsFor(bbox) {
+  /** The view a search covers, sized by the same rules as the server's shodanView(). */
+  viewBox(bbox) {
     const p = parseBox(bbox);
-    if (!p) return [];
-    const g = this.cellDeg || SHODAN_CELL_DEG;
+    if (!p) return null;
     const r = (v) => Number(v.toFixed(4));
     let [s, w, n, e] = p;
-    const span = SHODAN_MAX_DEG;
+    const span = this.maxDeg || SHODAN_VIEW.maxDeg;
+    const min = this.minPieceDeg || SHODAN_VIEW.minPieceDeg;
     if (n - s > span) { const c = (s + n) / 2; s = c - span / 2; n = c + span / 2; }
     if (e - w > span) { const c = (w + e) / 2; w = c - span / 2; e = c + span / 2; }
-    const out = [];
-    for (let y = Math.floor(s / g + 1e-9); y * g < n - 1e-9; y++) {
-      for (let x = Math.floor(w / g + 1e-9); x * g < e - 1e-9; x++) {
-        const cell = {
-          south: r(Math.max(-85, y * g)), north: r(Math.min(85, (y + 1) * g)),
-          west: r(Math.max(-180, x * g)), east: r(Math.min(180, (x + 1) * g)),
-        };
-        if (cell.north <= cell.south || cell.east <= cell.west) continue;
-        cell.key = `${cell.south},${cell.west},${cell.north},${cell.east}`;
-        out.push(cell);
-      }
-    }
-    return out;
+    const v = { south: r(s), west: r(w), north: r(n), east: r(e) };
+    if (v.north - v.south < min) v.north = r(v.south + min);
+    if (v.east - v.west < min) v.east = r(v.west + min);
+    v.key = `${v.south},${v.west},${v.north},${v.east}`;
+    return v;
   }
 
-  /** Covered only when every grid cell the view touches has been fetched. */
+  /**
+   * The ground in this view not yet answered: the view minus every answered
+   * view that still speaks for it, as rectangles. A sampled answer (only the
+   * first pages) speaks for a view only while the view is at least
+   * sampleMinShare of its area, so zooming well in asks about the smaller
+   * ground. Mirrors the server's heldShodanBoxes() and subtractBoxes().
+   */
+  uncovered(bbox) {
+    const v = this.viewBox(bbox);
+    if (!v) return [];
+    const now = Date.now();
+    this.covered = (this.covered || []).filter((c) => now - c.at < this.coverageTtlMs);
+    const share = this.sampleMinShare ?? SHODAN_VIEW.sampleMinShare;
+    const holes = this.covered.filter((c) => c.complete || boxArea(v) >= share * boxArea(c));
+    return subtractBoxes(v, holes, this.minPieceDeg || SHODAN_VIEW.minPieceDeg);
+  }
+
+  /** Covered when no ground in view is left to ask about. */
   isCovered(bbox) {
-    const cells = this.cellsFor(bbox);
-    return cells.length > 0 && cells.every((c) => super.isCovered(c.key));
+    return !!this.viewBox(bbox) && this.uncovered(bbox).length === 0;
   }
 
   async load(ctx) {
     const { bbox } = ctx;
-    const cells = this.cellsFor(bbox);
+    const view = this.viewBox(bbox);
     this.lastFetchedBbox = bbox;
-    // Coverage is recorded per cell below, not as one box by the base class.
+    // Coverage is recorded below, with whether the answer was complete.
     this.coveredBbox = false;
+    if (!view) return;
 
-    // Nearest the centre of the view first, so the ground being looked at
-    // fills in before the edges.
-    const mid = (c) => [(c.west + c.east) / 2, (c.south + c.north) / 2];
-    const cx = cells.length ? cells.reduce((a, c) => a + mid(c)[0], 0) / cells.length : 0;
-    const cy = cells.length ? cells.reduce((a, c) => a + mid(c)[1], 0) / cells.length : 0;
-    cells.sort((a, b) => Math.hypot(mid(a)[0] - cx, mid(a)[1] - cy)
-      - Math.hypot(mid(b)[0] - cx, mid(b)[1] - cy));
+    // One request for the whole view: the server works out which parts are
+    // already held and buys only the rest.
+    const data = await this.fetch('/api/shodan', { bbox: view.key, preset: 'all' });
+    this.lastQuery = data.query;
+    this.pagesMax = data.pagesMax || this.pagesMax;
+    this.total = Number(data.total) || 0;
+    this.pages = data.pages || 1;
+    this.area = data.area || null;
+    this.complete = data.complete ?? true;
+    this.partial = data.partial || null;
+    this.radiusKm = data.radiusKm ?? null;
 
-    let fetched = false;
-    for (const cell of cells) {
-      // The camera has moved on: keep what is in hand and let refresh() ask
-      // for the new view. Cells already drawn stay drawn.
-      if (this._viewBbox !== bbox) break;
-      // A forced refresh (Shift+SYNC) re-buys every cell; a plain one keeps
-      // the cells already paid for and only fetches new ground.
-      if (!this._forced && super.isCovered(cell.key)) continue;
-
-      const data = await this.fetch('/api/shodan', { bbox: cell.key, preset: 'all' });
-      fetched = true;
-      this.cellDeg = data.cellDeg || this.cellDeg || SHODAN_CELL_DEG;
-      this.lastQuery = data.query;
-      this.pagesMax = data.pagesMax || this.pagesMax;
-      // Keep this cell's free count-endpoint totals so a later pan that
-      // retains the cell still counts it in the area legend.
-      this.cellArea.set(cell.key, {
-        total: Number(data.total) || 0,
-        pages: data.pages || 1,
-        area: data.area || null,
-        complete: data.complete ?? true,
-        partial: data.partial || null,
-      });
-
-      const matches = data.matches || [];
-      for (const m of matches) {
-        m.id = `${m.ip}:${m.port}/${m.transport || 'tcp'}`;
-        if (Number.isFinite(m.lat) && Number.isFinite(m.lon)) this.ipLoc.set(m.ip, { lat: m.lat, lon: m.lon });
-      }
-      this.remember(matches);
-      this.markCovered(cell.key);
-      this.enqueueLookups(matches.map((m) => m.ip));
-      this.aggregateArea(bbox);
-      this.redraw();
-      ctx.onStatus?.();
+    const matches = data.matches || [];
+    for (const m of matches) {
+      m.id = `${m.ip}:${m.port}/${m.transport || 'tcp'}`;
+      if (Number.isFinite(m.lat) && Number.isFinite(m.lon)) this.ipLoc.set(m.ip, { lat: m.lat, lon: m.lon });
     }
-
-    // Every cell was already held: still refresh the legend for the cells now
-    // in view and repaint from the retained store.
-    if (!fetched) { this.aggregateArea(bbox); this.redraw(); }
-  }
-
-  /**
-   * Roll the per-cell count-endpoint data for the cells currently in view
-   * into the layer's area totals, covering retained and freshly fetched cells
-   * alike, so the legend describes the whole view rather than the last cell
-   * bought.
-   */
-  aggregateArea(bbox) {
-    const cells = this.cellsFor(bbox);
-    let total = 0;        // matching services across the in-view cells (search total)
-    let areaTotal = 0;    // services in the area, from the free count endpoint
-    let pages = 1;
-    let complete = true;
-    let partial = null;
-    let have = 0;
-    const byCategory = {};
-    const ipRows = new Map();
-    const orgRows = new Map();
-    for (const cell of cells) {
-      const a = this.cellArea.get(cell.key);
-      if (!a) { complete = false; continue; }   // a cell in view not yet fetched
-      have++;
-      total += a.total || 0;
-      areaTotal += Number(a.area?.total) || 0;
-      pages = Math.max(pages, a.pages || 1);
-      if (a.complete === false) complete = false;
-      if (a.partial) partial = a.partial;
-      for (const [cat, n] of Object.entries(a.area?.byCategory || {})) byCategory[cat] = (byCategory[cat] || 0) + n;
-      for (const row of a.area?.topIps || []) ipRows.set(row.ip, (ipRows.get(row.ip) || 0) + (row.count || 0));
-      for (const row of a.area?.topOrgs || []) orgRows.set(row.org, (orgRows.get(row.org) || 0) + (row.count || 0));
-    }
-    const top = (m, name) => [...m.entries()].map(([v, count]) => ({ [name]: v, count }))
-      .sort((x, y) => y.count - x.count).slice(0, 10);
-    this.total = total;
-    this.pages = pages;
-    this.complete = complete;
-    this.partial = partial;
-    this.area = have ? { total: areaTotal, byCategory, topIps: top(ipRows, 'ip'), topOrgs: top(orgRows, 'org') } : null;
+    this.remember(matches);
+    const q = data.queried || view;
+    (this.covered ||= []).push({
+      south: q.south, west: q.west, north: q.north, east: q.east,
+      complete: data.complete !== false, at: Date.now(),
+    });
+    while (this.covered.length > this.coverMax) this.covered.shift();
+    this.enqueueLookups(matches.map((m) => m.ip));
     this.returned = this.records().length;
-  }
-
-  clearCache() {
-    super.clearCache();
-    this.cellArea.clear();
+    this.redraw();
+    ctx.onStatus?.();
   }
 
   /* ---------------- per-machine lookups ---------------- */
@@ -2790,6 +2756,9 @@ function alprSprite(color, hasDirection) {
 }
 
 /** Small status chip overlaid on a live camera view. */
+/** How long a camera stream gets to start before the panel shows the still. */
+const CAM_STREAM_START_MS = 15_000;
+
 function liveBadge(text) {
   const b = document.createElement('span');
   b.className = 'cam-badge';
@@ -3080,7 +3049,7 @@ export class WebcamLayer extends Layer {
 
     // Agency cameras that stream rather than publish stills: a motion JPEG
     // plays in an <img> as it arrives, an MP4 clip in a muted <video>, and
-    // HLS natively where the browser has it (Safari) or as a link elsewhere.
+    // HLS through hls.js (natively only where there is no hls.js).
     const mjpeg = safeUrl(rec.mjpeg, { httpsOnly: true });
     const video = safeUrl(rec.video, { httpsOnly: true });
     const hls = safeUrl(rec.hls, { httpsOnly: true });
@@ -3096,9 +3065,11 @@ export class WebcamLayer extends Layer {
       this.liveEls = [img];
       return;
     }
-    const playable = video
-      || (hls && document.createElement('video').canPlayType?.('application/vnd.apple.mpegurl') ? hls : null);
-    if (playable && !globalThis.OP_DEMO) {
+    // A <video> with the still as its poster. Whatever plays in it, a stream
+    // that errors, or never starts, gives way to the refreshing still: a
+    // spinner over nothing is the one outcome the panel must not settle on.
+    const poster = safeUrl(rec.image, { httpsOnly: true });
+    const startVideo = (label) => {
       const v = document.createElement('video');
       v.className = 'cam-live';
       v.muted = true;
@@ -3106,24 +3077,8 @@ export class WebcamLayer extends Layer {
       v.playsInline = true;
       v.controls = true;
       v.setAttribute('referrerpolicy', 'no-referrer');
-      v.src = playable;
-      stage.append(v, liveBadge('live video'));
-      this.liveEls = [v];
-      return;
-    }
-    // Elsewhere HLS plays through hls.js, loaded the first time a stream is
-    // opened. The still is the poster until the video starts, and what the
-    // panel falls back to if the stream will not play.
-    if (hls && !globalThis.OP_DEMO) {
-      const v = document.createElement('video');
-      v.className = 'cam-live';
-      v.muted = true;
-      v.autoplay = true;
-      v.playsInline = true;
-      v.controls = true;
-      const poster = safeUrl(rec.image, { httpsOnly: true });
       if (poster) v.poster = poster;
-      const badge = liveBadge('connecting\u2026');
+      const badge = liveBadge(label);
       stage.append(v, badge);
       this.liveEls = [v, badge];
       const current = () => this.liveEls?.includes(v);
@@ -3133,14 +3088,42 @@ export class WebcamLayer extends Layer {
         if (rec.image) { this.enrich({ ...rec, hls: null, video: null }, root); return; }
         stage.append(Object.assign(document.createElement('p'), { className: 'hint', textContent: why }));
       };
+      // Long enough for a slow first segment, short enough that someone
+      // looking at the panel is not left waiting on a dead stream.
+      clearTimeout(this.liveWatchdog);
+      this.liveWatchdog = setTimeout(() => fallback('The live stream did not start.'), CAM_STREAM_START_MS);
+      v.onplaying = () => {
+        v.onplaying = null;
+        clearTimeout(this.liveWatchdog);
+        if (current()) badge.textContent = 'live video';
+      };
+      v.onerror = () => fallback('The live stream is not answering right now.');
+      return { v, badge, current, fallback };
+    };
+
+    if (video && !globalThis.OP_DEMO) {
+      startVideo('live video').v.src = video;
+      return;
+    }
+    // HLS plays through hls.js wherever the browser has Media Source
+    // Extensions, which is every desktop browser. Chrome now also answers
+    // "maybe" to canPlayType for HLS, but its own player refuses streams
+    // hls.js plays, so the native player is only for browsers that have no
+    // MSE at all (iPhone Safari). hls.js is loaded the first time a stream
+    // is opened.
+    if (hls && !globalThis.OP_DEMO) {
+      const { v, badge, current, fallback } = startVideo('connecting…');
       loadHlsJs().then((Hls) => {
         if (!current()) return;
-        if (!Hls?.isSupported?.()) { fallback('This browser cannot play the live stream.'); return; }
+        if (!Hls?.isSupported?.()) {
+          if (v.canPlayType?.('application/vnd.apple.mpegurl')) { v.src = hls; return; }
+          fallback('This browser cannot play the live stream.');
+          return;
+        }
         const player = new Hls({ maxBufferLength: 10, liveSyncDurationCount: 2, enableWorker: true });
         this.hlsPlayer = player;
         player.on(Hls.Events.MANIFEST_PARSED, () => {
           if (!current()) return;
-          badge.textContent = 'live video';
           v.play?.()?.catch?.(() => {});
         });
         player.on(Hls.Events.ERROR, (_, data) => {
@@ -3253,6 +3236,8 @@ export class WebcamLayer extends Layer {
    */
   stopLive() {
     this.stopRefresh();
+    clearTimeout(this.liveWatchdog);
+    this.liveWatchdog = null;
     // Stops its downloads, not only the picture.
     try { this.hlsPlayer?.destroy(); } catch { /* already gone */ }
     this.hlsPlayer = null;
@@ -3279,6 +3264,7 @@ export class WebcamLayer extends Layer {
         <div data-slot="inset"></div>
         <table>${rows([
           ['Source', CAM_SOURCE_LABEL[rec.source] || rec.source],
+          ['Publisher', rec.publisher],
           ['Channel', rec.channel],
           ['Category', rec.category],
           ['Pointing', rec.pan != null ? `${Math.round(rec.pan)}° pan, ${rec.tilt}° tilt` : null],
@@ -3292,6 +3278,7 @@ export class WebcamLayer extends Layer {
         ${safeUrl(rec.link) ? `<a class="ext" href="${esc(safeUrl(rec.link))}" target="_blank" rel="noopener noreferrer">Open source page ↗</a>` : ''}
         ${camFeedLink(rec)}
         ${safeUrl(rec.channelLink) ? `<a class="ext" href="${esc(safeUrl(rec.channelLink))}" target="_blank" rel="noopener noreferrer">Channel ↗</a>` : ''}
+        ${camCredit(rec)}
         <p class="hint">Cameras published for public viewing by their operators.</p>`,
     };
   }
@@ -3301,6 +3288,7 @@ const CAM_PLACEMENT = {
   geotag: 'the location its owner set',
   named: 'a place named in its title or channel (approximate)',
   area: 'the town it was found under (approximate)',
+  listed: 'the place its operator names it for (approximate)',
 };
 
 const CAM_COLOR = {
@@ -3314,6 +3302,19 @@ const CAM_COLOR = {
   nycdot: '#ffd166',
   openwebcamdb: '#8ac6ff',
   alertca: '#ff6b35',
+  usgs: '#4ea8de',
+  geonet: '#e76f51',
+  phenocam: '#80b918',
+  vegvesen: '#c8b6ff',
+  mlitriver: '#48cae4',
+  jma: '#f28482',
+  wra: '#5fa8d3',
+  sct: '#ffb703',
+  tenerife: '#fb8500',
+  vitoria: '#a7c957',
+  gipuzkoa: '#6a994e',
+  aemet: '#9d4edd',
+  loireatl: '#ff99c8',
 };
 
 const CAM_SOURCE_LABEL = {
@@ -3327,7 +3328,29 @@ const CAM_SOURCE_LABEL = {
   tfl: 'TfL JamCam (London)',
   digitraffic: 'Digitraffic road weather camera (Finland)',
   drivebc: 'DriveBC highway camera (British Columbia)',
+  usgs: 'USGS HIVIS streamgage camera',
+  geonet: 'GeoNet volcano camera (New Zealand)',
+  phenocam: 'PhenoCam Network vegetation camera',
+  vegvesen: 'Statens vegvesen road camera (Norway)',
+  mlitriver: 'MLIT river camera (Japan, river.go.jp)',
+  jma: 'JMA volcano monitoring camera (Japan)',
+  wra: 'Water Resources Agency river camera (Taiwan)',
+  sct: 'Servei Català de Trànsit road camera',
+  tenerife: 'Cabildo de Tenerife road camera',
+  vitoria: 'Vitoria-Gasteiz traffic camera',
+  gipuzkoa: 'Diputación Foral de Gipuzkoa camera',
+  aemet: 'AEMET Izaña observatory camera',
+  loireatl: 'Loire-Atlantique bridge and ferry camera',
 };
+
+/** The publisher's credit line and licence link, for cameras that carry one. */
+function camCredit(rec) {
+  if (!rec.credit) return '';
+  const url = safeUrl(rec.licence?.url, { httpsOnly: true });
+  const name = rec.licence?.name ? esc(rec.licence.name) : null;
+  const lic = name ? (url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${name}</a>` : name) : '';
+  return `<p class="hint cam-credit">${esc(rec.credit)}${lic ? ` (${lic})` : ''}</p>`;
+}
 
 let camCache = new Map();
 /**

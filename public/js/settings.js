@@ -103,7 +103,14 @@ export function collect(wv) {
     // it into a pin: the machine could move networks and the terminal would
     // keep opening over an address it no longer has.
     home: PINNED.has(wv.home?.source)
-      ? { lat: wv.home.lat, lon: wv.home.lon, h: wv.home.h, label: wv.home.label, source: wv.home.source }
+      ? {
+        lat: wv.home.lat, lon: wv.home.lon, h: wv.home.h,
+        // Only a home pinned from the view has these; a geolocated pin
+        // stores none rather than an undefined that will not round-trip.
+        ...(Number.isFinite(wv.home.heading) ? { heading: wv.home.heading } : {}),
+        ...(Number.isFinite(wv.home.pitch) ? { pitch: wv.home.pitch } : {}),
+        label: wv.home.label, source: wv.home.source,
+      }
       : null,
 
     basemap: {
@@ -208,6 +215,10 @@ export function apply(wv, s) {
           ? s.home.label.slice(0, 80) : `${lat.toFixed(4)}, ${lon.toFixed(4)}`,
         source: s.home.source,
       };
+      const heading = num(s.home.heading);
+      const pitch = num(s.home.pitch);
+      if (Number.isFinite(heading)) wv.home.heading = ((heading % 360) + 360) % 360;
+      if (Number.isFinite(pitch)) wv.home.pitch = Math.min(0, Math.max(-90, pitch));
     }
   }
 

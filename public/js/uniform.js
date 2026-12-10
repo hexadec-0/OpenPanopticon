@@ -32,10 +32,19 @@
 //    coarse one, and pinning it to a fine level would mean hundreds of
 //    imagery tiles for one patch near the horizon. So the layer is not drawn
 //    on ground tiles more than FAR_LEVELS coarser than its own level
-//    (minimumTerrainLevel). In practice that is only far towards the
-//    horizon of a tilted view, which is drawn dark.
-//  - Its layer sits directly above the aerial base layer, which is hidden
-//    once the pinned tiles have arrived, so the view never flashes empty.
+//    (minimumTerrainLevel).
+//  - The aerial base layer stays on underneath, always. Wherever the pinned
+//    layer has nothing to draw, the base shows through: the coarse ground it
+//    skips, and every patch whose pinned tiles have not arrived yet. Those
+//    patches are not only new ground: while finer ground is loading, Cesium
+//    draws coarser parents in its place, a block or a checkerboard of them
+//    at a time, and a parent's pinned tiles are often not loaded (or were
+//    evicted with it). Hiding the base left all of those as black holes
+//    that flickered as tiles came and went. The base has Cesium's own
+//    coarse-to-fine fallback, so it always has something to draw; where it
+//    shows, it may be a different survey, which is better than a hole.
+//    Where the pinned tiles have loaded they cover it completely.
+//  - Its layer sits directly above the aerial base layer.
 //  - On a change of level the new layer loads invisibly on top of the old
 //    one, which stays on screen until the new one has arrived and then goes.
 //  - If the centre of the screen is sky, there is no point to choose a
@@ -44,18 +53,21 @@
 const R = 6378137;            // WGS84 equatorial radius, m
 const TILE_PX = 256;          // Bing / World Imagery tile width
 const FAR_LEVELS = 2;         // drawn on ground tiles at most this much coarser (16 tiles each)
-const DARK = '#06090d';       // ground beyond the pinned far field
 const SWITCH_M = 20000;       // below this camera height the whole view goes high detail
 const HYSTERESIS_M = 500;     // so hovering at the line does not flicker
 // Above this, World Imagery's coarse levels are one global mosaic with no
 // seams to hide, so pinning buys nothing and Cesium's own layer is used.
-// Pinning up there also cost a black screen: the whole disc is on coarse
-// ground tiles, which a finer pinned layer will not draw on, and with the
-// base hidden nothing at all drew until every tile had loaded.
+// Up there the whole disc is on coarse ground tiles, which a finer pinned
+// layer does not draw on anyway.
 export const RELEASE_ABOVE_M = 250_000;
 const RELEASE_HYSTERESIS_M = 10_000;
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+/** Remove a pinned layer. */
+function dropLayer(layers, l) {
+  if (l && layers.contains(l)) layers.remove(l, true);
+}
 
 /** Tiles at `level` that a rectangle spans in a tiling scheme. */
 export function tileCount(ts, r, level) {
@@ -89,8 +101,6 @@ export class UniformDetail {
     this.layer = null;         // current pinned layer
     this.level = null;
     this.stale = [];           // superseded pinned layers, dropped once loaded
-    this.hidden = null;        // the base layer we hid
-    this.baseColor = null;     // the globe colour before we darkened it
     this.flushTimer = null;
     this.onUpdate = null;
     this.onLayer = null;       // the visible pinned layer changed (or went)
@@ -216,12 +226,6 @@ export class UniformDetail {
     const below = this.layer && layers.contains(this.layer) ? this.layer : base;
     layers.add(layer, layers.indexOf(below) + 1);
     if (this.layer) this.stale.push(this.layer);
-    // What is on screen may not cover the new view: a finer pinned layer
-    // does not draw on the coarser ground tiles of a view zoomed out, and
-    // the base is hidden. Show the base again while the new level loads, so
-    // the ground fills in progressively instead of staying dark until every
-    // tile has arrived. flush() hides it again once the new level is in.
-    this.unhide();
 
     this.layer = layer;
     this.level = plan.level;
@@ -229,8 +233,8 @@ export class UniformDetail {
     this.builtAt = performance.now();
     clearTimeout(this.flushTimer);
     // Normally the load-progress event finishes the swap; this is the
-    // backstop, and it waits for loading too, so the base is never hidden
-    // before the pinned tiles are there to replace it (up to 30 s).
+    // backstop, and it waits for loading too, so the old level stays up
+    // until the new one is there to replace it (up to 30 s).
     const backstop = (n) => {
       if (this.viewer.scene.globe.tilesLoaded || n >= 6) this.flush();
       else this.flushTimer = setTimeout(() => backstop(n + 1), 5000);
@@ -239,7 +243,7 @@ export class UniformDetail {
     this.onUpdate?.();
   }
 
-  /** Once the new level has loaded: drop what it replaced and hide the base. */
+  /** Once the new level has loaded: reveal it and drop what it replaced. */
   flush() {
     if (!this.layer) return;
     // A load-progress "0" straight after adding the layer predates its
@@ -250,42 +254,20 @@ export class UniformDetail {
     this.viewer.scene.requestRender();
     if (revealed) this.onLayer?.();
     const layers = this.viewer.imageryLayers;
-    for (const l of this.stale) if (layers.contains(l)) layers.remove(l, true);
+    for (const l of this.stale) dropLayer(layers, l);
     this.stale = [];
-    const base = this.getBase();
-    if (base && base !== this.layer && base.show) {
-      base.show = false;
-      this.hidden = base;
-      const globe = this.viewer.scene.globe;
-      if (!this.baseColor) this.baseColor = Cesium.Color.clone(globe.baseColor);
-      globe.baseColor = Cesium.Color.fromCssColorString(DARK);
-    }
   }
 
   /** Back to Cesium's own layer. */
   release() {
     clearTimeout(this.flushTimer);
     const layers = this.viewer.imageryLayers;
-    for (const l of [...this.stale, this.layer]) if (l && layers.contains(l)) layers.remove(l, true);
+    for (const l of [...this.stale, this.layer]) dropLayer(layers, l);
     this.stale = [];
     const had = !!this.layer;
     this.layer = null;
     this.level = null;
     this.tier = null;
-    // Re-show the base only if it is still the base. If the operator has
-    // switched to another map, the basemap code has already settled what
-    // shows, and the old aerial layer must stay hidden under it.
-    this.unhide();
     if (had) { this.onUpdate?.(); this.onLayer?.(); }
-  }
-
-  /** Show Cesium's own aerial layer again, if it is still the base map. */
-  unhide() {
-    if (this.hidden && this.hidden === this.getBase()) this.hidden.show = true;
-    this.hidden = null;
-    if (this.baseColor) {
-      this.viewer.scene.globe.baseColor = this.baseColor;
-      this.baseColor = null;
-    }
   }
 }

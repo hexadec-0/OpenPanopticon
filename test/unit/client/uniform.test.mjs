@@ -40,39 +40,53 @@ describe('UniformDetail at altitude', () => {
     };
   }
 
-  test('above the release height it lets go and shows the base map again', async () => {
-    globalThis.Cesium = { Color: { clone: (c) => c, fromCssColorString: (c) => c } };
+  test('above the release height it lets go and leaves only the base map', async () => {
+    globalThis.Cesium = {};
     const { UniformDetail, RELEASE_ABOVE_M } = await import('../../../public/js/uniform.js');
     const viewer = fakeViewer(RELEASE_ABOVE_M + 50_000);
-    const base = { show: false };
+    const base = { show: true };
     viewer.imageryLayers.add(base);
     const u = new UniformDetail(viewer, () => base);
-    // As if a pinned layer had been showing with the base hidden.
     u.layer = { alpha: 1 }; viewer.imageryLayers.add(u.layer);
-    u.hidden = base; u.baseColor = 'blue'; viewer.scene.globe.baseColor = '#06090d';
     await u.update();
     assert.equal(u.active, false);
-    assert.equal(base.show, true, 'base map is back');
-    assert.equal(viewer.scene.globe.baseColor, 'blue', 'no dark globe');
-    assert.ok(!viewer.imageryLayers.contains(u.layer));
+    assert.equal(base.show, true);
+    assert.deepEqual(viewer.imageryLayers._list, [base]);
   });
 
-  test('a new level shows the base while it loads, instead of a dark globe', async () => {
+  test('the base stays on under the pinned layer, so unloaded ground is never a hole', async () => {
     const tiles = { maximumLevel: 19 };
     globalThis.Cesium = {
-      Color: { clone: (c) => c, fromCssColorString: (c) => c },
       ImageryLayer: class { constructor(p, o) { this.provider = p; Object.assign(this, o); } },
     };
     const { UniformDetail } = await import('../../../public/js/uniform.js');
-    const viewer = fakeViewer(100_000);
-    const base = { show: false };
+    const viewer = fakeViewer(10_000);
+    const list = viewer.imageryLayers._list;
+    const base = { show: true };
     viewer.imageryLayers.add(base);
     const u = new UniformDetail(viewer, () => base);
-    u.hidden = base; u.baseColor = 'blue'; viewer.scene.globe.baseColor = '#06090d';
-    u.build(tiles, { tier: 'low', level: 6, floor: 9 }, base);
+    u.build(tiles, { tier: 'high', level: 15, floor: 13 }, base);
     clearTimeout(u.flushTimer);
-    assert.equal(base.show, true, 'the base fills in while the new level loads');
-    assert.equal(viewer.scene.globe.baseColor, 'blue');
-    assert.equal(u.layer.alpha, 0, 'the new level is still loading invisibly');
+    assert.equal(u.layer.minimumTerrainLevel, 13);
+    assert.deepEqual(list, [base, u.layer], 'directly above the base');
+    assert.equal(u.layer.alpha, 0, 'the new level loads invisibly');
+
+    u.builtAt = -1e9;
+    u.flush();
+    assert.equal(u.layer.alpha, 1, 'revealed once loaded');
+    assert.equal(base.show, true, 'the base is never hidden');
+    assert.equal(viewer.scene.globe.baseColor, 'blue', 'the globe colour is left alone');
+
+    const old = u.layer;
+    u.build(tiles, { tier: 'high', level: 16, floor: 13 }, base);
+    clearTimeout(u.flushTimer);
+    assert.deepEqual(list, [base, old, u.layer], 'the old level stays up while the new one loads');
+    u.builtAt = -1e9;
+    u.flush();
+    assert.deepEqual(list, [base, u.layer], 'then goes');
+
+    u.release();
+    assert.deepEqual(list, [base], 'release leaves only the base');
+    assert.equal(base.show, true);
   });
 });

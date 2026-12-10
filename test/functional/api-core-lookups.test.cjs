@@ -53,9 +53,10 @@ describe('/api/health', () => {
 describe('/api/config', () => {
   test('only what the browser needs: the Ion token, whether labels can be drawn, which tile hosts are cached', async () => {
     const strip = (c) => {
-      const { tileCache, retention, ...rest } = c;
+      const { tileCache, retention, shodanView, ...rest } = c;
       assert.ok(Array.isArray(tileCache.hosts));
-      assert.equal(retention.shodan, 30 * 86400_000);
+      assert.deepEqual(shodanView, { maxDeg: 0.8, minPieceDeg: 0.01, sampleMinShare: 0.25 });
+      assert.equal(retention.shodan, 60 * 86400_000);
       return rest;
     };
     assert.deepEqual(strip((await s.api('/api/config')).json()), { cesiumIonToken: null, streetViewKey: null, cartoLabels: true });

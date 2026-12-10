@@ -220,4 +220,46 @@ describe('AutoCycle.candidates', () => {
     const c = new AutoCycle(makeApp({ l: entityLayer([[100, 100, { id: 'left' }], [600, 100, { id: 'under-pane' }]]) }));
     assert.deepEqual(c.candidates().map((x) => x.record.id), ['left']);
   });
+
+  /** The left column: the intel panel at 0-300 and the sensor panel beside it. */
+  function leftPanels({ intel = true, sidebar = true, height = 600 } = {}) {
+    const panes = {
+      intel: { offsetLeft: 0, offsetWidth: 300, offsetHeight: height },
+      sidebar: { offsetLeft: intel ? 300 : 0, offsetWidth: 200, offsetHeight: height },
+    };
+    globalThis.document.getElementById = (id) => panes[id] || null;
+    globalThis.getComputedStyle = () => ({ display: 'block' });
+    globalThis.innerWidth = 800;
+    if (intel) document.body.classList.add('intel-open');
+    if (!sidebar) document.body.classList.add('sidebar-collapsed');
+  }
+  const spread = () => entityLayer([[100, 100, { id: 'under-intel' }], [400, 100, { id: 'under-sensors' }],
+    [600, 100, { id: 'clear' }], [700, 100, { id: 'clear-too' }]]);
+
+  test('stays clear of the open intel and sensor panels on the left', () => {
+    leftPanels();
+    const c = new AutoCycle(makeApp({ l: spread() }));
+    assert.deepEqual(c.candidates().map((x) => x.record.id), ['clear', 'clear-too']);
+  });
+
+  test('only the intel panel when the sensor panel is collapsed', () => {
+    leftPanels({ sidebar: false });
+    const c = new AutoCycle(makeApp({ l: spread() }));
+    assert.deepEqual(c.candidates().map((x) => x.record.id), ['under-sensors', 'clear', 'clear-too']);
+  });
+
+  test('only the sensor panel when the intel panel is closed', () => {
+    leftPanels({ intel: false });
+    const c = new AutoCycle(makeApp({ l: spread() }));
+    assert.deepEqual(c.candidates().map((x) => x.record.id), ['under-sensors', 'clear', 'clear-too']);
+  });
+
+  test('nothing is avoided with the UI hidden, or for a sensor sheet along the bottom', () => {
+    leftPanels();
+    document.body.classList.add('chrome-hidden');
+    assert.equal(new AutoCycle(makeApp({ l: spread() })).candidates().length, 4);
+    document.body.classList.remove('chrome-hidden');
+    leftPanels({ intel: false, height: 200 });
+    assert.equal(new AutoCycle(makeApp({ l: spread() })).candidates().length, 4);
+  });
 });

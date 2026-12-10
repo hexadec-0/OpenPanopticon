@@ -147,7 +147,7 @@ const CACHE_SCHEMA = [
   ['maps', 'tiles_max_size', '4096MB', 'Largest the tile folder may grow. Past it, the oldest tiles go first.'],
   ['maps', 'browser', '30d', 'How long the browser keeps its own copy of a tile, on top of the disk one.'],
   ['maps', 'scenes', '3d', 'Sentinel-2 scene searches: which scenes cover a view (not the imagery).'],
-  ['shodan', 'hosts', '30d', 'Shodan search results. Every miss spends a query credit, so this is also\n# how long a view is not paid for twice.'],
+  ['shodan', 'hosts', '60d', 'Shodan search results. Every miss spends a query credit, so this is also\n# how long a view is not paid for twice.'],
   ['shodan', 'credits', '1m', 'The remaining-credit count shown in the sidebar.'],
   ['overpass', 'infrastructure', '30d', 'OSM infrastructure layer (masts, substations, cameras, military, ...).\n# Overpass is donated capacity and rate-limits hard; mapped things change\n# over weeks.'],
   ['overpass', 'alpr', '30d', 'ALPR / Flock camera layer.'],
@@ -155,8 +155,8 @@ const CACHE_SCHEMA = [
   ['network', 'infrastructure', '30d', 'RIPE Atlas probes, cell towers (OpenCelliD), WiFi (WiGLE), Tor relays.'],
   ['network', 'mesh_live', '15m', 'Meshtastic nodes from meshmap.net (the whole world, one file; positions move).'],
   ['network', 'mesh_directory', '2h', 'MeshCore nodes from map.meshcore.io (the whole world, one large file).'],
-  ['cameras', 'directories', '14d', 'Webcam directories: NYC DOT, OpenWebcamDB, ALERTCalifornia, Caltrans,\n# TfL JamCams, Digitraffic (Finland), DriveBC.'],
-  ['cameras', 'agency', '6h', 'Road-agency and public cameras from the OSIRIS catalogue, per region:\n# which cameras exist and their addresses (the pictures are always live).'],
+  ['cameras', 'directories', '14d', 'Webcam directories: NYC DOT, OpenWebcamDB, ALERTCalifornia, Caltrans,\n# TfL JamCams, Digitraffic (Finland), DriveBC, JMA volcano cameras.'],
+  ['cameras', 'agency', '6h', 'Road-agency and public cameras from the OSIRIS catalogue, per region, and\n# the camera lists of USGS HIVIS, PhenoCam, Statens vegvesen, MLIT river.go.jp,\n# Taiwan WRA, Catalonia, Tenerife and Vitoria-Gasteiz: which cameras exist and\n# their addresses (the pictures are always live).'],
   ['cameras', 'youtube_live', '7d', 'YouTube live cameras found per view cell and on the listed channels:\n# which streams they are and where. Finding them costs 100-300 YouTube quota\n# units a cell, so they are held a week.'],
   ['cameras', 'youtube_live_check', '30m', 'How often the YouTube live cameras in view are checked to still be live\n# (1 quota unit per 50 cameras).'],
   ['cameras', 'windy', '6h', 'Windy webcams per view cell, every page of them. Positions and players\n# stay valid; Windy\'s preview-image links can expire sooner, which only\n# matters for a camera without a player.'],
@@ -176,6 +176,7 @@ const CACHE_SCHEMA = [
   ['current', 'threats', '1h', 'Feodo botnet command-and-control list.'],
   ['current', 'outages', '1h', 'Internet outages (IODA) and power outages (ODIN).'],
   ['current', 'radar', '4m', 'Weather radar frame list.'],
+  ['datafeeds', 'refresh', '30m', 'How often the Datafeeds panel checks service status pages, trending searches\n# and topics, and headlines on its own, and how long each answer is held.\n# The refresh button in the panel always checks at once. 0 turns the\n# automatic checks off.'],
   ['memory', 'max_entries', '5000', 'Most answers held in memory at once. The disk copies stay; this only\n# bounds memory.'],
   ['memory', 'label_tiles', '3000', 'Place-label tiles held in memory, on top of the disk copy.'],
 ];
@@ -208,6 +209,9 @@ const RETAIN = {};
 const RETAIN_TEXT = {};
 let cacheConfProblems = [];
 
+/** Old names still read from a hand-edited file: the panel was "Intel" before it was "Datafeeds". */
+const CACHE_RENAMED = { 'intel.refresh': 'datafeeds.refresh' };
+
 /** Read cache.conf over the defaults. Returns what it could not use. */
 function loadCacheConf(file = CACHE_CONF_FILE) {
   const vals = Object.fromEntries(CACHE_SCHEMA.map(([sec, key, def]) => [`${sec}.${key}`, parseSetting(`${sec}.${key}`, def)]));
@@ -225,7 +229,8 @@ function loadCacheConf(file = CACHE_CONF_FILE) {
       if (head) { sec = head[1].toLowerCase(); return; }
       const kv = /^([\w.-]+)\s*[=:]\s*(.+)$/.exec(line);
       if (!kv) { problems.push(`line ${i + 1}: expected "name = value"`); return; }
-      const name = sec ? `${sec}.${kv[1].toLowerCase()}` : kv[1].toLowerCase();
+      const typed = sec ? `${sec}.${kv[1].toLowerCase()}` : kv[1].toLowerCase();
+      const name = CACHE_RENAMED[typed] || typed;
       if (!(name in vals)) { problems.push(`line ${i + 1}: no setting called "${name}"`); return; }
       const v = parseSetting(name, kv[2]);
       if (v == null) { problems.push(`line ${i + 1}: "${kv[2].trim()}" is not a ${kindOf(name)} (${name})`); return; }
@@ -552,11 +557,17 @@ const VIEW_MAX_DEG = {
  */
 function snapFixed(b, step, maxDeg = Infinity) {
   const r = (v) => Number(v.toFixed(4));
+  // A step like 0.1 is not exact in binary, so an edge already on the grid
+  // divides to just under or over a whole number (-99.8 / 0.1 is
+  // -997.999...). Without the tolerance that edge snaps out a whole extra
+  // cell, and a cell the browser asks for by its own corners comes back as
+  // two. The browser's cellsFor() uses the same tolerance.
+  const EPS = 1e-9;
   const out = {
-    south: r(clamp(Math.floor(b.south / step) * step, -85, 85)),
-    west: r(clamp(Math.floor(b.west / step) * step, -180, 180)),
-    north: r(clamp(Math.ceil(b.north / step) * step, -85, 85)),
-    east: r(clamp(Math.ceil(b.east / step) * step, -180, 180)),
+    south: r(clamp(Math.floor(b.south / step + EPS) * step, -85, 85)),
+    west: r(clamp(Math.floor(b.west / step + EPS) * step, -180, 180)),
+    north: r(clamp(Math.ceil(b.north / step - EPS) * step, -85, 85)),
+    east: r(clamp(Math.ceil(b.east / step - EPS) * step, -180, 180)),
   };
   // Rounding at the clamps can collapse an edge to zero width.
   if (out.north <= out.south) out.north = r(out.south + step);
@@ -1081,83 +1092,48 @@ async function shodanSearch({ bbox, preset, custom, minGeo = true }) {
   const b = parseBbox(bbox);
   if (!b) throw new UpstreamError(400, 'bbox required as south,west,north,east');
 
-  // A fixed cell, not one sized to the view: zooming must not re-charge for
-  // a place already paid for. Before settling on the snapped box, reuse any
-  // box already bought that covers this view — see shodanIndex().
-  // Shodan's geo filter accepts a bounding box (north,west,south,east), so a
-  // snapped cell maps onto the query exactly — see buildQuery below.
+  // The view itself, not a grid cell around it: every query is the ground
+  // on screen, so its pages are spent there and nothing is drawn beyond it.
+  // A view wider than SHODAN_MAX_DEG keeps its middle.
+  const view = shodanView(b);
+
   // With the "all" preset the base is empty and the geo filter stands alone,
   // which Shodan accepts as a valid (credit-consuming) filtered query.
   const presetDef = SHODAN_PRESETS[preset] || SHODAN_PRESETS.all;
   const base = custom && custom.trim() ? custom.trim() : presetDef.query;
-  const buildQuery = (box) => {
-    // Shodan's geo filter takes a true bounding box: four values given as
-    // top-left lat,lon then bottom-right lat,lon — i.e. north,west,south,east.
-    // That asks for exactly the cell. The old centre+radius circle had to
-    // circumscribe the cell, so it covered ~1.6x the area: it spent the first
-    // pages on out-of-view hosts and made a cell harder to answer in full.
-    // Same filter, same credit cost, tighter and on-screen result set.
-    const g = `geo:"${box.north.toFixed(4)},${box.west.toFixed(4)},`
-      + `${box.south.toFixed(4)},${box.east.toFixed(4)}"`;
-    return `${base} ${g}`.trim();
-  };
 
-  // A bought box stands in for a smaller view only when its answer listed
-  // every match in it. A box answered with the first pages of millions holds
-  // a sample of the whole box, so a view inside it would be shown that
-  // sample (mostly whatever Shodan lists first, often somewhere else in the
-  // box) instead of what is actually in view.
-  let q = snapFixed(b, SHODAN_CELL_DEG, SHODAN_MAX_DEG);
-  if (!wantsFresh()) {
-    const bought = await findBoughtShodanBox(b, base, (box) => shodanAnswerComplete(buildQuery(box)));
-    if (bought) q = bought;
-  }
-  const query = buildQuery(q);
+  // Ground already bought for this filter that still answers for this view.
+  // Shodan's geo filter takes a point and radius or one rectangle, never a
+  // polygon, so what is left over is bought as rectangles, one search each.
+  const held = wantsFresh() ? [] : await heldShodanBoxes(view, base);
+  let pieces = subtractBoxes(view, held, SHODAN_MIN_PIECE_DEG);
+  // A view chopped into many slivers by earlier ones costs a credit per
+  // sliver; past a few, one rectangle around them all is cheaper.
+  if (pieces.length > SHODAN_MAX_PIECES) pieces = [boundingBox(pieces)];
 
-  // TTL.static, and on disk. Shodan rescans a host over days, so a fresher
-  // answer would rarely differ — and every miss spends a query credit, which
-  // is the one resource here that cannot be earned back by waiting.
-  //
-  // Up to SHODAN_PAGES pages of 100, each a credit and each cached on its
-  // own, so raising the page count later buys only the pages not yet held.
-  // A later page that cannot be bought (the credit reserve, an upstream
-  // refusal) ends the run and keeps the pages already in hand.
-  let fetched = false;
-  const buyPage = (page) => cachedPersistent(shodanPageKey(query, page), RETAIN['shodan.hosts'], async () => {
-    // About to spend a credit. Stop short of the wall rather than through
-    // it: running out mid-session leaves the layer dead until the month
-    // rolls over, and the reserve is what a deliberate lookup draws on.
-    await assertShodanCredit();
-    const out = await shodanGrab(shodanSearchUrl(query, page));
-    fetched = true;
-    return out;
-  });
-  const pages = [await buyPage(1)];
-  const upstreamTotal = Number(pages[0].total) || 0;
-  let held = (pages[0].matches || []).length;
+  const bought = [];
   let stopped = null;
-  for (let page = 2; page <= SHODAN_PAGES && held < upstreamTotal
-      && (pages[pages.length - 1].matches || []).length >= SHODAN_PAGE_SIZE; page++) {
+  for (const piece of pieces) {
     try {
-      const raw = await buyPage(page);
-      pages.push(raw);
-      held += (raw.matches || []).length;
+      bought.push(await buyShodanBox(piece, base));
     } catch (e) {
+      // Nothing in hand at all: the view failed. Otherwise keep what was
+      // bought (it is remembered, so a retry does not pay for it again) and
+      // say why the rest is missing.
+      if (!bought.length && !held.length) throw e;
       stopped = e.message;
       break;
     }
   }
-  const complete = held >= upstreamTotal;
-  await rememberShodanBox(q, base, fetched);
 
-  // The whole area's totals, from the count endpoint, which spends no query
-  // credit. A failure here costs the legend its totals, not the answer.
-  let area = null;
-  try { area = await shodanAreaCount(query); } catch { area = null; }
-
-  // Pages are fetched apart and can overlap, so one banner is kept once.
+  // Every banner on the ground in view, from the boxes already held and the
+  // ones just bought. Boxes overlap at their edges, so one banner is kept once.
+  const sources = [
+    ...await Promise.all(held.map(async (box) => ({ box, pages: await heldShodanPages(shodanBoxQuery(base, box)) }))),
+    ...bought,
+  ];
   const seen = new Set();
-  const matches = pages.flatMap((p) => p.matches || [])
+  const matches = sources.flatMap((s) => s.pages.flatMap((p) => p.matches || []))
     .filter((m) => {
       const k = `${m.ip_str}:${m.port}/${m.transport || 'tcp'}`;
       if (seen.has(k)) return false;
@@ -1188,32 +1164,128 @@ async function shodanSearch({ bbox, preset, custom, minGeo = true }) {
         category: serviceCategory(m.port, m.product, m.data),
       };
     })
-    .filter(Boolean);
+    .filter(Boolean)
+    // Only what is on screen. A held box can reach past the view's edge.
+    .filter((m) => !Number.isFinite(m.lat) || !Number.isFinite(m.lon)
+      || (m.lat >= view.south && m.lat <= view.north && m.lon >= view.west && m.lon <= view.east));
+
+  // The view's own totals, from the count endpoint, which spends no query
+  // credit. A failure here costs the legend its totals, not the answer.
+  const query = shodanBoxQuery(base, view);
+  let area = null;
+  try { area = await shodanAreaCount(query); } catch { area = null; }
 
   const byCategory = {};
   for (const m of matches) byCategory[m.category] = (byCategory[m.category] || 0) + 1;
+  const complete = !stopped && sources.every((s) => s.complete);
 
   return {
     query,
-    // The cell this answer covers. The browser marks *this* as covered, not
-    // the view it happened to ask about, so every zoom and pan inside the
-    // cell is served locally instead of being charged again.
-    queried: { south: q.south, west: q.west, north: q.north, east: q.east },
-    cellDeg: SHODAN_CELL_DEG,
-    radiusKm: bboxRadiusKm(q),
-    total: pages[0].total ?? matches.length,
+    // The ground this answer speaks for: the view, trimmed if it was too
+    // wide. The browser records this as covered.
+    queried: { south: view.south, west: view.west, north: view.north, east: view.east },
+    // How many rectangles were bought for it (0: all held already), and how
+    // many held ones it was answered from.
+    bought: bought.length,
+    held: held.length,
+    radiusKm: bboxRadiusKm(view),
+    total: area?.total ?? sources.reduce((n, s) => n + (Number(s.pages[0]?.total) || 0), 0),
     returned: matches.length,
-    // Whether every match in the area is here, or only the first pages.
+    // Whether every match on this ground is here, or only the first pages
+    // of some of it.
     complete,
-    pages: pages.length,
+    pages: Math.max(1, ...sources.map((s) => s.pages.length)),
     pagesMax: SHODAN_PAGES,
-    partial: stopped,
+    partial: stopped || sources.map((s) => s.partial).find(Boolean) || null,
     area,
     note: custom ? null : presetDef.note,
     byCategory,
     vulnerable: matches.filter((m) => m.vulns.length).length,
     matches,
   };
+}
+
+/** The view a search covers: rounded, and trimmed to SHODAN_MAX_DEG around its middle. */
+function shodanView(b) {
+  const r = (v) => Number(v.toFixed(4));
+  let { south, west, north, east } = b;
+  const span = SHODAN_MAX_DEG;
+  if (north - south > span) { const c = (south + north) / 2; south = c - span / 2; north = c + span / 2; }
+  if (east - west > span) { const c = (west + east) / 2; west = c - span / 2; east = c + span / 2; }
+  const v = { south: r(south), west: r(west), north: r(north), east: r(east) };
+  // A degenerate view (a point) still needs some ground to ask about.
+  if (v.north - v.south < SHODAN_MIN_PIECE_DEG) v.north = r(v.south + SHODAN_MIN_PIECE_DEG);
+  if (v.east - v.west < SHODAN_MIN_PIECE_DEG) v.east = r(v.west + SHODAN_MIN_PIECE_DEG);
+  return v;
+}
+
+/**
+ * Shodan's geo filter as a bounding box: four values, top-left lat,lon then
+ * bottom-right lat,lon, i.e. north,west,south,east. It asks for exactly the
+ * box. The filter has no polygon form; anything else is several boxes.
+ */
+function shodanBoxQuery(base, box) {
+  const g = `geo:"${box.north.toFixed(4)},${box.west.toFixed(4)},`
+    + `${box.south.toFixed(4)},${box.east.toFixed(4)}"`;
+  return `${base} ${g}`.trim();
+}
+
+/**
+ * Buy one rectangle: up to SHODAN_PAGES pages of 100, each a credit and each
+ * cached on its own, so raising the page count later buys only the pages
+ * not yet held. A later page that cannot be bought (the credit reserve, an
+ * upstream refusal) ends the run and keeps the pages already in hand. A
+ * first page that cannot be bought throws.
+ */
+async function buyShodanBox(box, base) {
+  const query = shodanBoxQuery(base, box);
+  let fetched = false;
+  const buyPage = (page) => cachedPersistent(shodanPageKey(query, page), RETAIN['shodan.hosts'], async () => {
+    // About to spend a credit. Stop short of the wall rather than through
+    // it: running out mid-session leaves the layer dead until the month
+    // rolls over, and the reserve is what a deliberate lookup draws on.
+    await assertShodanCredit();
+    takeShodanDailyCredit();
+    let out;
+    try {
+      out = await shodanGrab(shodanSearchUrl(query, page));
+    } catch (e) {
+      giveBackShodanDailyCredit();
+      throw e;
+    }
+    fetched = true;
+    return out;
+  });
+  const pages = [await buyPage(1)];
+  const upstreamTotal = Number(pages[0].total) || 0;
+  let have = (pages[0].matches || []).length;
+  let partial = null;
+  for (let page = 2; page <= SHODAN_PAGES && have < upstreamTotal
+      && (pages[pages.length - 1].matches || []).length >= SHODAN_PAGE_SIZE; page++) {
+    try {
+      const raw = await buyPage(page);
+      pages.push(raw);
+      have += (raw.matches || []).length;
+    } catch (e) {
+      partial = e.message;
+      break;
+    }
+  }
+  const complete = have >= upstreamTotal;
+  await rememberShodanBox(box, base, fetched, complete);
+  return { box, pages, complete, partial };
+}
+
+/** The cached pages of a query bought earlier, in order, as far as they go. */
+async function heldShodanPages(query) {
+  const ttl = RETAIN['shodan.hosts'];
+  const pages = [];
+  for (let page = 1; page <= 10; page++) {
+    const raw = await peekCached(shodanPageKey(query, page), ttl);
+    if (!raw) break;
+    pages.push(raw);
+  }
+  return pages;
 }
 
 /**
@@ -1429,18 +1501,103 @@ async function shodanCredits() {
 }
 
 
-// How coarse a cell one Shodan query covers. Bigger means fewer credits and
-// a wider blast radius per query; 0.25 degrees is roughly 28km, so a city is
-// a handful of cells and every zoom level inside one reuses the same answer.
-const SHODAN_CELL_DEG = Number(process.env.SHODAN_CELL_DEG || '0.25');
+// The widest view one search covers, trimmed around the view's middle. A
+// tilted camera's view rectangle runs out to the horizon; this keeps that
+// from becoming one query spread thin over a region.
+const SHODAN_MAX_DEG = (() => {
+  const v = Number(process.env.SHODAN_MAX_DEG);
+  return Number.isFinite(v) && v > 0 ? v : 0.8;
+})();
 
-// And the widest box one query will cover. Shodan takes a centre and a
-// radius, so an unbounded view becomes an unbounded radius.
-const SHODAN_MAX_DEG = Number(process.env.SHODAN_MAX_DEG || '2');
+// Leftover ground narrower than this (about 1km) is not bought: a sliver
+// along the edge of ground already held is a whole credit for a strip.
+const SHODAN_MIN_PIECE_DEG = 0.01;
+
+// The most rectangles one view's leftover ground is bought as. Past this,
+// one rectangle around them all.
+const SHODAN_MAX_PIECES = 4;
+
+// A held box whose answer is only a sample (the first pages of more matches
+// than that) answers for a view only while the view is at least this
+// fraction of its area. Zoom in further and the smaller view is asked about,
+// so a city is not shown a few hits from the wider area's sample.
+const SHODAN_SAMPLE_MIN_SHARE = 0.25;
 
 // Stop spending when the account gets this low, leaving a reserve for
 // deliberate lookups rather than map panning.
 const SHODAN_CREDIT_FLOOR = Number(process.env.SHODAN_CREDIT_FLOOR || '5');
+
+// The most query credits spent in one day (this machine's local date). A
+// month's credits can otherwise go in one evening of flying between cities.
+// 0 turns the limit off.
+const SHODAN_DAILY_LIMIT = (() => {
+  const v = Number(process.env.SHODAN_DAILY_LIMIT);
+  return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 10;
+})();
+
+// Today's spend, kept in its own small file so a restart does not hand out a
+// fresh day's allowance. Read directly rather than through the disk cache,
+// which a SYNC request bypasses.
+const SHODAN_SPEND_FILE = path.join(PROVIDERS_DIR, 'shodan-spend.json');
+const shodanSpend = { day: null, n: 0, loaded: false };
+
+/** Local calendar date, YYYY-MM-DD. */
+function localDay(t = new Date()) {
+  const p = (v) => String(v).padStart(2, '0');
+  return `${t.getFullYear()}-${p(t.getMonth() + 1)}-${p(t.getDate())}`;
+}
+
+/** Credits spent today, rolling over at local midnight. */
+function shodanSpentToday() {
+  if (!shodanSpend.loaded) {
+    shodanSpend.loaded = true;
+    try {
+      const rec = JSON.parse(fs.readFileSync(SHODAN_SPEND_FILE, 'utf8'));
+      if (rec && typeof rec.day === 'string' && Number.isFinite(rec.n)) {
+        shodanSpend.day = rec.day;
+        shodanSpend.n = rec.n;
+      }
+    } catch { /* no file yet */ }
+  }
+  const today = localDay();
+  if (shodanSpend.day !== today) { shodanSpend.day = today; shodanSpend.n = 0; }
+  return shodanSpend.n;
+}
+
+function saveShodanSpend() {
+  try {
+    fs.mkdirSync(PROVIDERS_DIR, { recursive: true });
+    fs.writeFileSync(SHODAN_SPEND_FILE, JSON.stringify({ day: shodanSpend.day, n: shodanSpend.n }));
+  } catch (e) {
+    log('warn', `could not save the Shodan daily spend: ${e.message}`);
+  }
+}
+
+/**
+ * Take one credit from today's allowance, or refuse. Taken before the call
+ * rather than after it, so searches waiting on the request gate cannot all
+ * pass the check at once; giveBack() returns it if the call fails.
+ */
+function takeShodanDailyCredit() {
+  if (!SHODAN_DAILY_LIMIT) return;
+  const spent = shodanSpentToday();
+  if (spent >= SHODAN_DAILY_LIMIT) {
+    const err = new UpstreamError(429,
+      `Today's Shodan budget of ${SHODAN_DAILY_LIMIT} query credits is spent. `
+      + 'Ground already bought still draws normally; new ground is bought again '
+      + 'after midnight. Change the limit with SHODAN_DAILY_LIMIT in .env (0 turns it off).');
+    err.retryAfter = null;
+    throw err;
+  }
+  shodanSpend.n = spent + 1;
+  saveShodanSpend();
+}
+
+function giveBackShodanDailyCredit() {
+  if (!SHODAN_DAILY_LIMIT) return;
+  shodanSpentToday();
+  if (shodanSpend.n > 0) { shodanSpend.n -= 1; saveShodanSpend(); }
+}
 
 // Shodan allows about one request a second per key and answers a faster
 // burst with refusals. Every call to it, search or credit check, waits its
@@ -1509,15 +1666,15 @@ function boxContains(outer, b) {
 /**
  * The boxes Shodan has already been paid for, per query filter.
  *
- * Queries are the minimal whole-cell cover of the view, so a later view that
- * sits inside an earlier, larger box snaps to a different (smaller) box and
- * would be charged again. Keeping a list of what was bought lets that view be
- * answered from the box that already covers it. The list lives in memory and
+ * Each search is one view, or the part of a view not already held. A later
+ * view is answered from the boxes it overlaps, and only the ground none of
+ * them covers is bought. The list lives in memory and
  * on disk, so it outlasts a restart just as the answers themselves do; an
  * entry is only used while its answer is still cached.
  */
 const SHODAN_INDEX_KEY = 'shodan:index';
-const SHODAN_INDEX_MAX = 500;
+// Every view bought is one entry, so this is a few weeks of browsing.
+const SHODAN_INDEX_MAX = 3000;
 let shodanIdx = null;
 
 async function shodanIndex() {
@@ -1536,29 +1693,79 @@ async function shodanIndex() {
   return shodanIdx;
 }
 
-/** The smallest bought box for this filter that covers the view, if any. */
-async function findBoughtShodanBox(view, base, stillCached) {
-  const hits = (await shodanIndex())
-    .filter((e) => e.baseHash === diskKeyHash(base) && boxContains(e, view))
-    .sort((x, y) => (x.north - x.south) * (x.east - x.west) - (y.north - y.south) * (y.east - y.west));
-  for (const e of hits) {
-    const box = { south: e.south, west: e.west, north: e.north, east: e.east, step: e.step };
-    if (await stillCached(box)) return box;
+const boxArea = (b) => Math.max(0, b.north - b.south) * Math.max(0, b.east - b.west);
+const boxesOverlap = (a, b) => a.west < b.east && a.east > b.west && a.south < b.north && a.north > b.south;
+
+/**
+ * The boxes bought for this filter that still answer for part of this view:
+ * overlapping it, still cached, and either complete or not so much larger
+ * than the view that their sample says little about it.
+ */
+async function heldShodanBoxes(view, base) {
+  const baseHash = diskKeyHash(base);
+  const out = [];
+  for (const e of await shodanIndex()) {
+    if (e.baseHash !== baseHash || !boxesOverlap(e, view)) continue;
+    const box = { south: e.south, west: e.west, north: e.north, east: e.east };
+    const query = shodanBoxQuery(base, box);
+    // Entries saved before the flag existed are judged from the answer.
+    const complete = typeof e.complete === 'boolean' ? e.complete : await shodanAnswerComplete(query);
+    if (!complete && boxArea(view) < SHODAN_SAMPLE_MIN_SHARE * boxArea(box)) continue;
+    if (!(await peekCached(shodanPageKey(query, 1), RETAIN['shodan.hosts']))) continue;
+    out.push({ ...box, complete });
   }
-  return null;
+  return out;
 }
 
 /** Record a box as bought. `fresh` means its answer was just fetched. */
-async function rememberShodanBox(q, base, fresh) {
+async function rememberShodanBox(q, base, fresh, complete) {
   const idx = await shodanIndex();
   const baseHash = diskKeyHash(base);
   const i = idx.findIndex((e) => e.baseHash === baseHash && e.south === q.south && e.west === q.west
     && e.north === q.north && e.east === q.east);
-  if (i >= 0 && !fresh) return;            // already known, nothing new to save
+  if (i >= 0 && !fresh && idx[i].complete === complete) return;   // already known
   if (i >= 0) idx.splice(i, 1);
-  idx.push({ south: q.south, west: q.west, north: q.north, east: q.east, step: q.step, baseHash, savedAt: Date.now() });
+  idx.push({ south: q.south, west: q.west, north: q.north, east: q.east, complete, baseHash, savedAt: Date.now() });
   if (idx.length > SHODAN_INDEX_MAX) idx.splice(0, idx.length - SHODAN_INDEX_MAX);
   await writeDiskCache(SHODAN_INDEX_KEY, idx);
+}
+
+/**
+ * A box minus every box in `holes`, as rectangles. Each hole cuts a piece
+ * into at most four: the full-width strips above and below it, and the parts
+ * left and right of it between them. Pieces thinner than minDeg either way
+ * are dropped. The browser's ShodanLayer does the same sum to tell whether a
+ * view is already held.
+ */
+function subtractBoxes(box, holes, minDeg = 0) {
+  const r = (v) => Number(v.toFixed(4));
+  let pieces = [{ south: box.south, west: box.west, north: box.north, east: box.east }];
+  for (const h of holes) {
+    const next = [];
+    for (const p of pieces) {
+      if (!boxesOverlap(p, h)) { next.push(p); continue; }
+      if (h.north < p.north) next.push({ south: h.north, west: p.west, north: p.north, east: p.east });
+      if (h.south > p.south) next.push({ south: p.south, west: p.west, north: h.south, east: p.east });
+      const s = Math.max(p.south, h.south);
+      const n = Math.min(p.north, h.north);
+      if (h.west > p.west) next.push({ south: s, west: p.west, north: n, east: h.west });
+      if (h.east < p.east) next.push({ south: s, west: h.east, north: n, east: p.east });
+    }
+    pieces = next;
+  }
+  return pieces
+    .map((p) => ({ south: r(p.south), west: r(p.west), north: r(p.north), east: r(p.east) }))
+    .filter((p) => p.north - p.south >= minDeg - 1e-9 && p.east - p.west >= minDeg - 1e-9
+      && p.north > p.south && p.east > p.west)
+    .sort((a, b) => boxArea(b) - boxArea(a));
+}
+
+/** The smallest box around all of these. */
+function boundingBox(boxes) {
+  return {
+    south: Math.min(...boxes.map((b) => b.south)), west: Math.min(...boxes.map((b) => b.west)),
+    north: Math.max(...boxes.map((b) => b.north)), east: Math.max(...boxes.map((b) => b.east)),
+  };
 }
 
 /** Is this key already answered, in memory or on disk? */
@@ -2395,6 +2602,9 @@ const overpassGate = {
   // Overpass's own ratio varies with load; 1.0 matches it under moderate
   // load, and /api/status corrects us whenever we guess short.
   coolFactor: 1.0,
+  // After a success, ask the mirror's /api/status when it next has a slot
+  // instead of guessing. Off only in tests that count upstream calls.
+  probeAfterSuccess: true,
   // Longest a request waits in the queue for a mirror to free up before it
   // is answered with a 429 instead. Kept short: a parked request holds one
   // of the browser's six connections to this server.
@@ -2403,7 +2613,9 @@ const overpassGate = {
 
 function overpassMirror(endpoint) {
   let m = overpassGate.mirrors.get(endpoint);
-  if (!m) { m = { freeAt: 0, strikes: 0 }; overpassGate.mirrors.set(endpoint, m); }
+  // strikes: refusals in a row (429/504). downs: hard failures in a row
+  // (5xx, unreachable, our timeout) — a mirror that is down, not busy.
+  if (!m) { m = { freeAt: 0, strikes: 0, downs: 0 }; overpassGate.mirrors.set(endpoint, m); }
   return m;
 }
 
@@ -2415,6 +2627,16 @@ function overpassNextFree() {
 /** Cooldown after the nth refusal in a row: 15 s doubling, capped at 5 min. */
 function overpassBackoffMs(n) {
   return Math.min(300_000, 15_000 * 2 ** Math.max(0, n - 1));
+}
+
+/**
+ * Rest after the nth hard failure in a row: 30 s doubling, capped at 10 min.
+ * A flat 30 s meant a mirror that stayed down was free again sooner than a
+ * healthy one finishing its post-query cool-down, so every retry went to the
+ * dead mirror and skipped the live one — for hours.
+ */
+function overpassDownMs(n) {
+  return Math.min(600_000, 30_000 * 2 ** Math.max(0, n - 1));
 }
 
 /** A few seconds of spread, so two retries never land on the same instant. */
@@ -2503,12 +2725,33 @@ async function overpassQuery(ql, label = 'Overpass') {
     let lastErr;
     const failures = [];   // one short line per mirror, for the summary
 
-    for (const endpoint of OVERPASS_ENDPOINTS) {
+    // Mirrors that are answering go first, in preference order; mirrors that
+    // have been failing go last, so a dead one is never asked ahead of a live
+    // one that is merely cooling down.
+    const order = OVERPASS_ENDPOINTS
+      .map((e, i) => ({ e, i, downs: overpassMirror(e).downs }))
+      .sort((a, b) => (a.downs > 0) - (b.downs > 0) || a.i - b.i)
+      .map((x) => x.e);
+    const healthy = order.filter((e) => overpassMirror(e).downs === 0);
+
+    for (const endpoint of order) {
       const m = overpassMirror(endpoint);
-      const cooling = m.freeAt - Date.now();
+      let cooling = m.freeAt - Date.now();
+      // A live mirror that frees up shortly is worth waiting for when the
+      // only alternative is one that has been failing: skipping it and
+      // asking the broken one instead is what kept a whole area empty.
+      if (cooling > 1000 && m.downs === 0 && cooling <= overpassGate.maxInlineWaitMs
+          && healthy.length === 1) {
+        await sleep(cooling);
+        cooling = 0;
+      }
       if (cooling > 1000) {
-        rateLimited++;
-        failures.push(`${hostOf(endpoint)}: cooling down ${Math.ceil(cooling / 1000)}s`);
+        if (m.downs > 0) {
+          failures.push(`${hostOf(endpoint)}: failing, resting ${Math.ceil(cooling / 1000)}s`);
+        } else {
+          rateLimited++;
+          failures.push(`${hostOf(endpoint)}: cooling down ${Math.ceil(cooling / 1000)}s`);
+        }
         continue;
       }
       if (cooling > 0) await sleep(cooling);
@@ -2522,14 +2765,23 @@ async function overpassQuery(ql, label = 'Overpass') {
             'User-Agent': USER_AGENT,
           },
           body: new URLSearchParams({ data: ql }),
-        }, { label, timeoutMs: 45000 });
+        }, { label, timeoutMs: (overpassLimits.timeoutSec + 30) * 1000 });
+        // Giving up before Overpass does (it may wait 15 s for a slot, then
+        // run for the whole [timeout:]) threw away answers seconds from done,
+        // while the query kept running there and kept the slot.
 
-        // The slot is held for a cool-down after we are done with it. Book
-        // that, so the next query waits it out here instead of being turned
-        // away there.
+        // The slot is held for a cool-down after we are done with it. Ask
+        // the mirror when it next has a slot: it usually allows two per IP,
+        // so the other one is often free at once. Guessing "as long as the
+        // query ran" left a working mirror idle for 40 s after every heavy
+        // query, and the next request went to a dead mirror instead.
         const ran = Date.now() - t0;
-        m.freeAt = Date.now() + Math.min(60_000, Math.round(ran * overpassGate.coolFactor));
+        const free = overpassGate.probeAfterSuccess ? await overpassSlotWait(endpoint) : null;
+        m.freeAt = Date.now() + (free != null
+          ? free * 1000
+          : Math.min(60_000, Math.round(ran * overpassGate.coolFactor)));
         m.strikes = 0;
+        m.downs = 0;
         overpassGate.consecutive429 = 0;
         return out;
       } catch (e) {
@@ -2544,16 +2796,19 @@ async function overpassQuery(ql, label = 'Overpass') {
           if (secs == null) secs = await overpassSlotWait(endpoint);
           const ms = secs != null ? secs * 1000 + 1000 : overpassBackoffMs(m.strikes);
           m.freeAt = Math.max(m.freeAt, Date.now() + ms + jitterMs());
-        } else if (e.status === 504) {
+        } else if (e.status === 504 || /timed out/i.test(e.message || '')) {
           // Overpass's own 504 is "server too busy for a query this size";
           // ours is a timeout, after which the query still runs there and
-          // still holds the slot. Either way that mirror wants a rest.
+          // still holds the slot. Either way that mirror wants a rest — but
+          // it is busy, not down, so it keeps its place in the order.
           rateLimited++;
           m.strikes++;
           m.freeAt = Math.max(m.freeAt, Date.now() + overpassBackoffMs(m.strikes) + jitterMs());
         } else {
-          // Down or erroring: try it again later, not on the very next call.
-          m.freeAt = Math.max(m.freeAt, Date.now() + 30_000);
+          // Down or erroring: rest it, longer each time it fails again, so a
+          // mirror that stays down gets out of the way of the others.
+          m.downs++;
+          m.freeAt = Math.max(m.freeAt, Date.now() + overpassDownMs(m.downs) + jitterMs());
         }
       }
     }
@@ -2891,7 +3146,14 @@ async function overpassFetchCells(need, presets, byKey, step, label, ttl, held, 
   // Memory-only, briefly: joins a duplicate request already in flight.
   const raw = await cached(`overpass-q:${ql}`, 60_000, () => overpassQuery(ql, label));
   const elements = raw.elements || [];
-  const full = elements.length >= overpassLimits.queryCap;
+  // Overpass answers a query that ran out of time or memory with 200, the
+  // elements it had so far, and a remark. Stored as is, that partial answer
+  // stood in for the full one for 30 days. Treat it like an overflow: these
+  // cells are too heavy to share a query, so split and ask again; a single
+  // cell that still runs out is kept in memory only, as truncated.
+  const aborted = typeof raw.remark === 'string' && /runtime error|timed out|out of memory/i.test(raw.remark);
+  if (aborted) log('warn', `${label}: Overpass stopped the query early (${clip(raw.remark, 120)}) — ${need.length > 1 ? 'asking in smaller parts' : 'not storing it'}`);
+  const full = aborted || elements.length >= overpassLimits.queryCap;
 
   if (full) {
     for (const c of need) overpassDense.set(denseKey(presets, c), Date.now() + OVERPASS_DENSE_MS);
@@ -2900,7 +3162,7 @@ async function overpassFetchCells(need, presets, byKey, step, label, ttl, held, 
     const parts = splitCells(need);
     // Degenerate split (all on one side): fall through and store as truncated.
     if (parts) {
-      log('info', `${label}: ${need.length} cells came back over ${overpassLimits.queryCap} elements — asking in two parts`);
+      if (!aborted) log('info', `${label}: ${need.length} cells came back over ${overpassLimits.queryCap} elements — asking in two parts`);
       for (const part of nearestPartsFirst(parts, at)) {
         await overpassFetchCells(part, presets, byKey, step, label, ttl, held, at);
       }
@@ -4023,6 +4285,13 @@ async function enrich({ ip }) {
 // SIGNALS — region-scale telemetry with no useful point geometry
 // ---------------------------------------------------------------------------
 
+/** IODA's dashboard page for an entity (country/IR, region/1234, asn/12345). */
+function iodaDashboardUrl(type, code) {
+  return /^(country|region|asn)$/.test(type) && /^[A-Za-z0-9-]{1,16}$/.test(String(code ?? ''))
+    ? `https://ioda.inetintel.cc.gatech.edu/${type}/${code}`
+    : 'https://ioda.inetintel.cc.gatech.edu/';
+}
+
 async function iodaOutages() {
   const now = Math.floor(Date.now() / 1000);
   const url = new URL('https://api.ioda.inetintel.cc.gatech.edu/v2/outages/summary');
@@ -4042,6 +4311,7 @@ async function iodaOutages() {
       return {
         code: cc,
         name: d.entity?.name || cc,
+        url: iodaDashboardUrl('country', cc),
         events: d.event_cnt,
         score: d.scores?.overall ?? null,
         lat: centroid?.[0] ?? null,
@@ -4054,6 +4324,57 @@ async function iodaOutages() {
       };
     })
     .sort((a, b) => b.events - a.events);
+}
+
+/**
+ * IODA's outage events over the last day, one per stretch of time in which a
+ * country, region or network (ASN) fell below its usual signal level. The
+ * summary above only counts them per country; this lists each one, so
+ * regional and single-network outages show too. The score is IODA's own
+ * measure of how large the drop was.
+ */
+async function iodaEvents() {
+  const now = Math.floor(Date.now() / 1000);
+  const url = new URL('https://api.ioda.inetintel.cc.gatech.edu/v2/outages/events');
+  url.searchParams.set('from', String(now - 86400));
+  url.searchParams.set('until', String(now));
+  url.searchParams.set('format', 'ioda');
+  url.searchParams.set('limit', '200');
+
+  const raw = await cached('ioda:events', RETAIN['current.outages'],
+    () => grab(url, {}, { label: 'IODA events', timeoutMs: 25000 }));
+
+  const seen = new Set();
+  return (Array.isArray(raw?.data) ? raw.data : []).map((e) => {
+    // The ioda format names the entity "country/IR"; codf nests it.
+    const [type, code] = typeof e?.location === 'string'
+      ? e.location.split('/') : [e?.entity?.type, e?.entity?.code];
+    const start = Number(e?.start ?? e?.from);
+    if (!type || code == null || code === '' || !Number.isFinite(start)) return null;
+    const key = `${type}/${code}@${start}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const dur = Number(e.duration ?? (Number(e.until) - start));
+    const end = Number.isFinite(dur) && dur > 0 ? start + dur : null;
+    // IODA lags a few minutes, so an event running to the edge of the window is still on.
+    const ongoing = end == null || end >= now - 1800;
+    const centroid = type === 'country' ? COUNTRY_CENTROIDS[String(code).toUpperCase()] : null;
+    const score = Number(e.score);
+    return {
+      type: String(type), code: String(code),
+      name: intelText(e.location_name || e.entity?.name || code, 120),
+      started: new Date(start * 1000).toISOString(),
+      ended: ongoing ? null : new Date(end * 1000).toISOString(),
+      durationS: end ? end - start : null,
+      ongoing,
+      score: Number.isFinite(score) ? score : null,
+      url: iodaDashboardUrl(String(type), code),
+      lat: centroid?.[0] ?? null,
+      lon: centroid?.[1] ?? null,
+    };
+  }).filter(Boolean)
+    .sort((a, b) => (b.ongoing - a.ongoing) || ((b.score ?? 0) - (a.score ?? 0)))
+    .slice(0, 40);
 }
 
 async function eiaGrid() {
@@ -4149,6 +4470,547 @@ async function signals({ bbox }) {
     problems: {
       ioda: err(ioda), eia: err(eia), cloudflare: err(cf), seismographs: err(shake),
     },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// INTEL — service status, trending topics and headlines for the intel panel
+//
+// Nothing here has a place on the globe; the panel lists it beside the map.
+// Service status comes from each provider's own status page. Those are the
+// providers' statements, not user reports: Downdetector publishes no API, so
+// a service that is failing without saying so reads as operational until its
+// page catches up. Internet outages by country (IODA, Cloudflare Radar) cover
+// whole networks, which no status page speaks for.
+// ---------------------------------------------------------------------------
+
+/**
+ * Pages on Atlassian Statuspage, which answers the same /api/v2/summary.json
+ * everywhere. [id, name, host, category]
+ */
+const INTEL_STATUSPAGES = [
+  ['cloudflare', 'Cloudflare', 'www.cloudflarestatus.com', 'Cloud & CDN'],
+  ['akamai', 'Akamai', 'www.akamaistatus.com', 'Cloud & CDN'],
+  ['digitalocean', 'DigitalOcean', 'status.digitalocean.com', 'Cloud & CDN'],
+  ['vercel', 'Vercel', 'www.vercel-status.com', 'Cloud & CDN'],
+  ['netlify', 'Netlify', 'www.netlifystatus.com', 'Cloud & CDN'],
+  ['mongodb', 'MongoDB Cloud', 'status.mongodb.com', 'Cloud & CDN'],
+  ['snowflake', 'Snowflake', 'status.snowflake.com', 'Cloud & CDN'],
+  ['github', 'GitHub', 'www.githubstatus.com', 'Developer'],
+  ['npm', 'npm', 'status.npmjs.org', 'Developer'],
+  ['atlassian', 'Atlassian', 'status.atlassian.com', 'Developer'],
+  ['hashicorp', 'HashiCorp', 'status.hashicorp.com', 'Developer'],
+  ['sentry', 'Sentry', 'status.sentry.io', 'Developer'],
+  ['newrelic', 'New Relic', 'status.newrelic.com', 'Developer'],
+  ['openai', 'OpenAI', 'status.openai.com', 'AI'],
+  ['discord', 'Discord', 'discordstatus.com', 'Social & comms'],
+  ['reddit', 'Reddit', 'www.redditstatus.com', 'Social & comms'],
+  ['twitch', 'Twitch', 'status.twitch.com', 'Social & comms'],
+  ['twilio', 'Twilio', 'status.twilio.com', 'Social & comms'],
+  ['dropbox', 'Dropbox', 'status.dropbox.com', 'Productivity'],
+  ['box', 'Box', 'status.box.com', 'Productivity'],
+  ['figma', 'Figma', 'status.figma.com', 'Productivity'],
+  ['miro', 'Miro', 'status.miro.com', 'Productivity'],
+  ['trello', 'Trello', 'status.trello.com', 'Productivity'],
+  ['asana', 'Asana', 'status.asana.com', 'Productivity'],
+  ['zapier', 'Zapier', 'status.zapier.com', 'Productivity'],
+  ['1password', '1Password', 'status.1password.com', 'Productivity'],
+  ['hubspot', 'HubSpot', 'status.hubspot.com', 'Commerce & finance'],
+  ['shopify', 'Shopify', 'www.shopifystatus.com', 'Commerce & finance'],
+  ['squarespace', 'Squarespace', 'status.squarespace.com', 'Commerce & finance'],
+  ['coinbase', 'Coinbase', 'status.coinbase.com', 'Commerce & finance'],
+  ['epicgames', 'Epic Games', 'status.epicgames.com', 'Gaming'],
+  ['ubiquiti', 'Ubiquiti', 'status.ui.com', 'Network'],
+  // From the top 500 of the Tranco list of 2026-12-08, each read live as a
+  // Statuspage summary that day.
+  ['linkedin', 'LinkedIn', 'www.linkedin-status.com', 'Social & comms'],
+  ['pinterest', 'Pinterest', 'www.pintereststatus.com', 'Social & comms'],
+  ['zoom', 'Zoom', 'www.zoomstatus.com', 'Social & comms'],
+  ['vimeo', 'Vimeo', 'www.vimeostatus.com', 'Social & comms'],
+  ['intuit', 'Intuit', 'status.intuit.com', 'Commerce & finance'],
+  ['digicert', 'DigiCert', 'status.digicert.com', 'Network'],
+  ['gandi', 'Gandi', 'status.gandi.net', 'Network'],
+  ['apache', 'Apache Software Foundation', 'status.apache.org', 'Developer'],
+  // Second pass over the same list, 2026-12-09, each read live as a
+  // Statuspage summary. Where a company's status address forwards elsewhere,
+  // the host is where it lands.
+  ['anthropic', 'Anthropic (Claude)', 'status.claude.com', 'AI'],
+  ['canva', 'Canva', 'www.canvastatus.com', 'Productivity'],
+  ['calendly', 'Calendly', 'calendlystatus.com', 'Productivity'],
+  ['teamviewer', 'TeamViewer', 'status.teamviewer.com', 'Productivity'],
+  ['bitly', 'Bitly', 'status.bitly.com', 'Productivity'],
+  ['duolingo', 'Duolingo', 'status.duolingo.com', 'Productivity'],
+  ['wikimedia', 'Wikimedia (Wikipedia)', 'www.wikimediastatus.net', 'Media'],
+  ['medium', 'Medium', 'status.medium.com', 'Media'],
+  ['plex', 'Plex', 'status.plex.tv', 'Media'],
+  ['unsplash', 'Unsplash', 'status.unsplash.com', 'Media'],
+  ['etsy', 'Etsy', 'www.etsystatus.com', 'Commerce & finance'],
+  ['square', 'Square (Weebly)', 'www.issquareup.com', 'Commerce & finance'],
+  ['wix', 'Wix', 'status.wix.com', 'Commerce & finance'],
+  ['launchdarkly', 'LaunchDarkly', 'status.launchdarkly.com', 'Developer'],
+  ['statsig', 'Statsig', 'status.statsig.com', 'Developer'],
+  ['appsflyer', 'AppsFlyer', 'status.appsflyer.com', 'Developer'],
+  ['branch', 'Branch', 'status.branch.io', 'Developer'],
+  ['braze', 'Braze', 'braze.statuspage.io', 'Developer'],
+  ['bunny', 'bunny.net', 'status.bunny.net', 'Cloud & CDN'],
+  ['godaddy', 'GoDaddy', 'status.godaddy.com', 'Network'],
+  ['cpanel', 'cPanel', 'status.cpanel.net', 'Network'],
+  ['imperva', 'Imperva', 'status.imperva.com', 'Network'],
+  ['paloalto', 'Palo Alto Networks', 'status.paloaltonetworks.com', 'Network'],
+  ['hcaptcha', 'hCaptcha', 'www.hcaptchastatus.com', 'Network'],
+  ['geforcenow', 'NVIDIA GeForce NOW', 'status.geforcenow.com', 'Gaming'],
+  // From the operator's top-1,000 list by search traffic, 2026-12-09: every
+  // domain was tried at status.<domain>, <name>status.com and
+  // www.<name>status.com; these answered as Statuspage summaries.
+  ['trustpilot', 'Trustpilot', 'status.trustpilot.com', 'Commerce & finance'],
+  ['wise', 'Wise', 'status.wise.com', 'Commerce & finance'],
+  ['toast', 'Toast', 'status.toasttab.com', 'Commerce & finance'],
+  ['doordash', 'DoorDash', 'www.doordashstatus.com', 'Commerce & finance'],
+  ['mercari', 'Mercari', 'status.mercari.com', 'Commerce & finance'],
+  ['poshmark', 'Poshmark', 'status.poshmark.com', 'Commerce & finance'],
+  ['xe', 'Xe', 'status.xe.com', 'Commerce & finance'],
+  ['morningstar', 'Morningstar', 'status.morningstar.com', 'Commerce & finance'],
+  ['goodrx', 'GoodRx', 'status.goodrx.com', 'Commerce & finance'],
+  ['bbb', 'Better Business Bureau', 'status.bbb.org', 'Commerce & finance'],
+  ['coursera', 'Coursera', 'status.coursera.org', 'Education'],
+  ['khanacademy', 'Khan Academy', 'status.khanacademy.org', 'Education'],
+  ['ck12', 'CK-12', 'status.ck12.org', 'Education'],
+  ['libretexts', 'LibreTexts', 'status.libretexts.org', 'Education'],
+  ['brainly', 'Brainly', 'status.brainly.com', 'Education'],
+  ['ebsco', 'EBSCO', 'status.ebsco.com', 'Education'],
+  ['niche', 'Niche', 'status.niche.com', 'Education'],
+  ['ucdavis', 'UC Davis', 'status.ucdavis.edu', 'Education'],
+  ['dailymotion', 'Dailymotion', 'status.dailymotion.com', 'Media'],
+  ['wattpad', 'Wattpad', 'status.wattpad.com', 'Media'],
+  ['giphy', 'GIPHY', 'status.giphy.com', 'Media'],
+  ['pbs', 'PBS', 'status.pbs.org', 'Media'],
+  ['vocal', 'Vocal', 'status.vocal.media', 'Media'],
+  ['substack', 'Substack', 'substack.statuspage.io', 'Media'],
+  ['vecteezy', 'Vecteezy', 'status.vecteezy.com', 'Media'],
+  ['accuweather', 'AccuWeather', 'status.accuweather.com', 'Media'],
+  ['cookpad', 'Cookpad', 'www.cookpadstatus.com', 'Media'],
+  ['ancestry', 'Ancestry', 'status.ancestry.com', 'Media'],
+  ['prezi', 'Prezi', 'www.prezistatus.com', 'Productivity'],
+  ['zoominfo', 'ZoomInfo', 'status.zoominfo.com', 'Productivity'],
+  ['rocketreach', 'RocketReach', 'status.rocketreach.co', 'Productivity'],
+  ['birdeye', 'Birdeye', 'status.birdeye.com', 'Productivity'],
+  ['virgilio', 'Virgilio Mail', 'status.virgilio.it', 'Social & comms'],
+  ['dev', 'DEV Community', 'status.dev.to', 'Developer'],
+];
+
+/**
+ * Outages that began longer ago than this are left out. Some providers leave
+ * an event open for months (AWS has kept regional events listed most of a
+ * year); by then it says nothing about whether the service works today.
+ */
+const INTEL_MAX_AGE_MS = 90 * 86400_000;
+/** Incidents that began (or, with no start, were last updated) within INTEL_MAX_AGE_MS. */
+function intelRecent(incidents, now = Date.now()) {
+  return incidents.filter((i) => {
+    const t = Date.parse(i.started || i.updated || '');
+    return !Number.isFinite(t) || now - t <= INTEL_MAX_AGE_MS;
+  });
+}
+
+/** Worst first. 'unknown' is a page that could not be read. */
+const INTEL_RANK = { critical: 5, major: 4, minor: 3, maintenance: 2, unknown: 1, ok: 0 };
+const intelWorse = (a, b) => ((INTEL_RANK[a] ?? 0) >= (INTEL_RANK[b] ?? 0) ? a : b);
+
+/** Plain text, whitespace collapsed, cut to a length the panel can show. */
+function intelText(s, max = 280) {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+}
+
+/** An ISO time from a date string or epoch seconds/ms, or null. */
+function intelTime(v) {
+  if (v == null || v === '') return null;
+  const s = String(v).trim();
+  const n = /^\d+$/.test(s) ? Number(s) * (s.length <= 10 ? 1000 : 1) : Date.parse(s);
+  return Number.isFinite(n) ? new Date(n).toISOString() : null;
+}
+
+/** Promise.allSettled over fn(item), with no more than `limit` running at once. */
+async function inBatches(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      try { out[i] = { status: 'fulfilled', value: await fn(items[i], i) }; } catch (reason) { out[i] = { status: 'rejected', reason }; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+// --- RSS / Atom ---------------------------------------------------------------
+// The feeds are small and regular, so a few patterns read them without an XML
+// parser (there is none without a dependency). Everything comes out as plain
+// text; the browser escapes it like any other upstream text.
+
+const XML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+function xmlDecode(s) {
+  return String(s ?? '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+      if (e[0] === '#') {
+        const n = e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+        return Number.isFinite(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : '';
+      }
+      return XML_ENTITIES[e.toLowerCase()] ?? m;
+    })
+    // Feeds that escape their HTML once (&lt;p&gt;) decode into tags here.
+    .replace(/<[^>]*>/g, ' ');
+}
+const xmlTagRe = (tag) => tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** Text of the first <tag> in a block, or null. Namespaced tags (ht:x) work. */
+function xmlField(block, tag) {
+  const t = xmlTagRe(tag);
+  const m = new RegExp(`<${t}(?:\\s[^>]*)?>([\\s\\S]*?)</${t}>`, 'i').exec(block);
+  if (!m) return null;
+  return intelText(xmlDecode(m[1]), 600) || null;
+}
+/** Every <tag>…</tag> inside a block. */
+function xmlBlocks(block, tag) {
+  const t = xmlTagRe(tag);
+  return String(block).match(new RegExp(`<${t}(?:\\s[^>]*)?>[\\s\\S]*?</${t}>`, 'gi')) || [];
+}
+/** An attribute of the first <tag>, decoded, or null. */
+function xmlAttr(block, tag, attr) {
+  const m = new RegExp(`<${xmlTagRe(tag)}\\s[^>]*?\\b${attr}\\s*=\\s*("([^"]*)"|'([^']*)')`, 'i').exec(block);
+  return m ? xmlDecode(m[2] ?? m[3]).trim() : null;
+}
+
+/** RSS 2.0, RDF and Atom items as { title, url, published, summary, source, block }. */
+function feedItems(xml) {
+  const text = String(xml || '');
+  const items = xmlBlocks(text, 'item');
+  return (items.length ? items : xmlBlocks(text, 'entry')).map((b) => ({
+    title: xmlField(b, 'title'),
+    url: safeUrl(xmlField(b, 'link') || xmlAttr(b, 'link', 'href')),
+    published: intelTime(xmlField(b, 'pubDate') || xmlField(b, 'dc:date') || xmlField(b, 'updated') || xmlField(b, 'published')),
+    summary: xmlField(b, 'description') || xmlField(b, 'summary'),
+    source: xmlField(b, 'source'),
+    block: b,
+  })).filter((i) => i.title);
+}
+
+// --- Service status -------------------------------------------------------------
+
+/**
+ * Parts of a status page left out, by service id: components with a matching
+ * name, and incidents whose title matches or whose every component does.
+ * cPanel's page carries its web store, which says nothing about whether
+ * cPanel itself works.
+ */
+const INTEL_IGNORE = {
+  cpanel: /store\.cpanel\.net/i,
+};
+
+/** Statuspage summary.json as one service record. */
+function statuspageRecord([id, name, host, category], raw) {
+  let state = { none: 'ok', minor: 'minor', major: 'major', critical: 'critical', maintenance: 'maintenance' }[raw?.status?.indicator] || 'ok';
+  const ignore = INTEL_IGNORE[id];
+  const ignored = (i) => !!ignore && (ignore.test(i?.name || '')
+    || (Array.isArray(i?.components) && i.components.length > 0 && i.components.every((c) => ignore.test(c?.name || ''))));
+  let dropped = 0;
+  const keep = (i) => (ignored(i) ? (dropped++, false) : true);
+  const incidents = (raw?.incidents || [])
+    .filter((i) => i && i.status !== 'resolved' && i.status !== 'postmortem' && i.status !== 'completed')
+    .filter(keep)
+    .map((i) => ({
+      title: intelText(i.name, 160),
+      status: i.status || null,
+      impact: i.impact || null,
+      started: intelTime(i.started_at || i.created_at),
+      updated: intelTime(i.updated_at),
+      detail: intelText(i.incident_updates?.[0]?.body, 280) || null,
+      url: safeUrl(i.shortlink) || `https://${host}`,
+    }));
+  const maint = (raw?.scheduled_maintenances || []).filter((m) => m?.status === 'in_progress').filter(keep).map((m) => ({
+    title: intelText(m.name, 160), status: 'in progress', impact: 'maintenance',
+    started: intelTime(m.scheduled_for || m.started_at), updated: intelTime(m.updated_at),
+    detail: intelText(m.incident_updates?.[0]?.body, 280) || null,
+    url: safeUrl(m.shortlink) || `https://${host}`,
+  }));
+  const affected = (raw?.components || [])
+    .filter((c) => c && !c.group && c.status && c.status !== 'operational')
+    .filter(keep)
+    .map((c) => `${intelText(c.name, 60)} (${String(c.status).replace(/_/g, ' ')})`)
+    .slice(0, 8);
+  const recent = intelRecent(incidents);
+  let summary = intelText(raw?.status?.description, 120) || null;
+  // A page whose only trouble is an incident left open past INTEL_MAX_AGE_MS,
+  // or something in INTEL_IGNORE, with every other component working, is
+  // treated as working.
+  if ((incidents.length || dropped) && !recent.length && !maint.length && !affected.length) {
+    state = 'ok';
+    summary = incidents.length ? 'No recent incidents' : 'All Systems Operational';
+  }
+  if (maint.length) state = intelWorse(state, 'maintenance');
+  for (const i of recent) state = intelWorse(state, i.impact === 'critical' ? 'critical' : i.impact === 'major' ? 'major' : 'minor');
+  return {
+    id, name, category, url: `https://${host}`, state, summary,
+    incidents: [...recent, ...maint].slice(0, 6), affected,
+  };
+}
+
+async function statuspageService(entry) {
+  const [id, name, host] = entry;
+  const raw = await cached(`intel:sp:${id}`, RETAIN['datafeeds.refresh'],
+    () => grab(`https://${host}/api/v2/summary.json`, { headers: { Accept: 'application/json' } },
+      { label: name, timeoutMs: 12000 }));
+  return statuspageRecord(entry, raw);
+}
+
+/** A service record whose state is the worst of its incidents. */
+function intelService(id, name, category, url, all, quiet, affected = []) {
+  const incidents = intelRecent(all);
+  let state = 'ok';
+  for (const i of incidents) state = intelWorse(state, i.impact === 'major' ? 'major' : i.impact === 'maintenance' ? 'maintenance' : 'minor');
+  const n = incidents.length;
+  return {
+    id, name, category, url, state,
+    summary: n ? `${n} open incident${n > 1 ? 's' : ''}` : quiet,
+    incidents: incidents.slice(0, 6), affected,
+  };
+}
+
+/** AWS Health's public list of current events. It is served as UTF-16. */
+async function awsService() {
+  const events = await cached('intel:aws', RETAIN['datafeeds.refresh'], async () => {
+    const buf = await grab('https://health.aws.amazon.com/public/currentevents', {}, { as: 'buffer', label: 'AWS Health', timeoutMs: 15000 });
+    let text;
+    if (buf[0] === 0xff && buf[1] === 0xfe) text = buf.subarray(2).toString('utf16le');
+    else if (buf[0] === 0xfe && buf[1] === 0xff) text = Buffer.from(buf.subarray(2)).swap16().toString('utf16le');
+    else if (buf.length > 1 && buf[1] === 0) text = buf.toString('utf16le');
+    else text = buf.toString('utf8').replace(/^﻿/, '');
+    try { return JSON.parse(text.trim() || '[]'); } catch { throw new UpstreamError(502, 'AWS Health returned malformed JSON'); }
+  });
+  const incidents = (Array.isArray(events) ? events : []).map((e) => {
+    const last = (e.event_log || []).at(-1) || {};
+    return {
+      title: intelText(`${e.service_name || e.service || 'AWS'}${e.region_name ? ` (${e.region_name})` : ''}: ${last.summary || e.summary || 'event'}`, 160),
+      status: null,
+      impact: Number(e.status) >= 3 ? 'major' : 'minor',
+      started: intelTime(e.date), updated: intelTime(last.timestamp),
+      detail: intelText(last.message, 280) || null,
+      url: 'https://health.aws.amazon.com/health/status',
+    };
+  });
+  return intelService('aws', 'Amazon Web Services', 'Cloud & CDN', 'https://health.aws.amazon.com/health/status', incidents, 'No open events');
+}
+
+/** Google Cloud's incident history; an incident with no end is still open. */
+async function gcpService() {
+  const list = await cached('intel:gcp', RETAIN['datafeeds.refresh'],
+    () => grab('https://status.cloud.google.com/incidents.json', {}, { label: 'Google Cloud status', timeoutMs: 20000 }));
+  const open = (Array.isArray(list) ? list : []).filter((i) => i && !i.end);
+  const incidents = open.map((i) => ({
+    title: intelText(i.external_desc, 160),
+    status: i.status_impact ? String(i.status_impact).replace(/_/g, ' ').toLowerCase() : null,
+    impact: i.severity === 'high' ? 'major' : 'minor',
+    started: intelTime(i.begin), updated: intelTime(i.modified),
+    detail: intelText(i.most_recent_update?.text, 280) || null,
+    url: (i.uri && safeUrl(`https://status.cloud.google.com/${String(i.uri).replace(/^\/+/, '')}`)) || 'https://status.cloud.google.com/',
+  }));
+  const affected = [...new Set(open.flatMap((i) => (i.affected_products || []).map((p) => intelText(p.title, 60))))].slice(0, 8);
+  return intelService('gcp', 'Google Cloud', 'Cloud & CDN', 'https://status.cloud.google.com/', incidents, 'No open incidents', affected);
+}
+
+/** Azure posts an RSS item for each active incident and nothing otherwise. */
+async function azureService() {
+  const xml = await cached('intel:azure', RETAIN['datafeeds.refresh'],
+    () => grab('https://azure.status.microsoft/en-us/status/feed/', {}, { as: 'text', label: 'Azure status', timeoutMs: 15000 }));
+  const incidents = feedItems(xml).map((i) => ({
+    title: intelText(i.title, 160), status: null, impact: 'major', started: i.published, updated: i.published,
+    detail: i.summary ? intelText(i.summary, 280) : null, url: i.url || 'https://azure.status.microsoft/en-us/status',
+  }));
+  return intelService('azure', 'Microsoft Azure', 'Cloud & CDN', 'https://azure.status.microsoft/en-us/status', incidents, 'No active incidents');
+}
+
+async function slackService() {
+  const raw = await cached('intel:slack', RETAIN['datafeeds.refresh'],
+    () => grab('https://slack-status.com/api/v2.0.0/current', {}, { label: 'Slack status', timeoutMs: 12000 }));
+  const incidents = (raw?.active_incidents || []).map((i) => ({
+    title: intelText(i.title, 160),
+    status: i.status || null,
+    impact: i.type === 'outage' ? 'major' : i.type === 'notice' ? 'maintenance' : 'minor',
+    started: intelTime(i.date_created), updated: intelTime(i.date_updated),
+    detail: intelText(i.notes?.[0]?.body, 280) || (Array.isArray(i.services) && i.services.length ? intelText(`Affects ${i.services.join(', ')}`, 280) : null),
+    url: safeUrl(i.url) || 'https://slack-status.com/',
+  }));
+  return intelService('slack', 'Slack', 'Social & comms', 'https://slack-status.com/', incidents, 'All systems go');
+}
+
+async function intelStatus() {
+  const jobs = [
+    { id: 'aws', name: 'Amazon Web Services', category: 'Cloud & CDN', url: 'https://health.aws.amazon.com/health/status', run: awsService },
+    { id: 'gcp', name: 'Google Cloud', category: 'Cloud & CDN', url: 'https://status.cloud.google.com/', run: gcpService },
+    { id: 'azure', name: 'Microsoft Azure', category: 'Cloud & CDN', url: 'https://azure.status.microsoft/en-us/status', run: azureService },
+    { id: 'slack', name: 'Slack', category: 'Social & comms', url: 'https://slack-status.com/', run: slackService },
+    ...INTEL_STATUSPAGES.map((e) => ({ id: e[0], name: e[1], category: e[3], url: `https://${e[2]}`, run: () => statuspageService(e) })),
+  ];
+  const settle = (p) => p.then((v) => ({ v }), (e) => ({ e }));
+  const [results, ioda, iodaEv, radar] = await Promise.all([
+    // ~100 pages: enough at once that a slow one does not hold up the rest.
+    inBatches(jobs, 20, (j) => j.run()),
+    settle(iodaOutages()),
+    settle(iodaEvents()),
+    CFG.cloudflareToken ? settle(cached('intel:cfradar', RETAIN['datafeeds.refresh'], () => cloudflareRadar())) : Promise.resolve({ v: null }),
+  ]);
+
+  const problems = {};
+  const services = results.map((r, i) => {
+    const j = jobs[i];
+    if (r.status === 'fulfilled') return r.value;
+    problems[j.id] = r.reason?.message || String(r.reason);
+    return { id: j.id, name: j.name, category: j.category, url: j.url, state: 'unknown', summary: 'Status page unreachable', incidents: [], affected: [] };
+  });
+  services.sort((a, b) => (INTEL_RANK[b.state] ?? 0) - (INTEL_RANK[a.state] ?? 0) || a.name.localeCompare(b.name));
+  if (ioda.e) problems.ioda = ioda.e.message;
+  if (iodaEv.e) problems.iodaEvents = iodaEv.e.message;
+  if (radar.e) problems.cloudflare = radar.e.message;
+
+  return {
+    checkedAt: new Date().toISOString(),
+    services,
+    counts: Object.fromEntries(Object.keys(INTEL_RANK).map((k) => [k, services.filter((s) => s.state === k).length])),
+    internet: (ioda.v || []).slice(0, 20),
+    internetEvents: iodaEv.v || [],
+    radar: radar.v && radar.v.filter((a) => {
+      const t = Date.parse(a.startDate || '');
+      return !Number.isFinite(t) || Date.now() - t <= INTEL_MAX_AGE_MS;
+    }),
+    maxAgeDays: INTEL_MAX_AGE_MS / 86400_000,
+    configured: { cloudflare: !!CFG.cloudflareToken },
+    problems,
+  };
+}
+
+// --- Trending and headlines -----------------------------------------------------
+
+/** Countries with both a Google Trends feed and an English Google News edition. */
+const INTEL_GEOS = ['US', 'GB', 'CA', 'AU', 'IN', 'IE', 'NZ', 'SG', 'ZA', 'NG', 'PH'];
+
+async function googleTrends(geo) {
+  const xml = await cached(`intel:trends:${geo}`, RETAIN['datafeeds.refresh'],
+    () => grab(`https://trends.google.com/trending/rss?geo=${geo}`, {}, { as: 'text', label: 'Google Trends', timeoutMs: 15000 }));
+  return feedItems(xml).slice(0, 20).map((i) => ({
+    title: intelText(i.title, 120),
+    traffic: xmlField(i.block, 'ht:approx_traffic'),
+    published: i.published,
+    url: `https://www.google.com/search?q=${encodeURIComponent(i.title)}`,
+    news: xmlBlocks(i.block, 'ht:news_item').slice(0, 3).map((n) => ({
+      title: xmlField(n, 'ht:news_item_title'),
+      url: safeUrl(xmlField(n, 'ht:news_item_url')),
+      source: xmlField(n, 'ht:news_item_source'),
+    })).filter((n) => n.title && n.url),
+  }));
+}
+
+/** Bluesky's trending topics: the nearest open stand-in for X trends, which need a paid API. */
+async function blueskyTrends() {
+  const raw = await cached('intel:bsky', RETAIN['datafeeds.refresh'],
+    () => grab('https://public.api.bsky.app/xrpc/app.bsky.unspecced.getTrendingTopics?limit=20', {}, { label: 'Bluesky', timeoutMs: 12000 }));
+  return (raw?.topics || []).slice(0, 20).map((t) => ({
+    title: intelText(t.displayName || t.topic, 100),
+    detail: intelText(t.description, 200) || null,
+    url: (typeof t.link === 'string' && t.link.startsWith('/') && safeUrl(`https://bsky.app${t.link}`))
+      || `https://bsky.app/search?q=${encodeURIComponent(t.topic || '')}`,
+  })).filter((t) => t.title);
+}
+
+/** [id, name, url for a geo] */
+const INTEL_NEWS_FEEDS = [
+  ['gnews', 'Google News', (geo) => `https://news.google.com/rss?hl=en-${geo}&gl=${geo}&ceid=${geo}:en`],
+  ['bbc', 'BBC News', () => 'https://feeds.bbci.co.uk/news/world/rss.xml'],
+  ['aje', 'Al Jazeera', () => 'https://www.aljazeera.com/xml/rss/all.xml'],
+];
+
+async function newsFeed([id, name, urlFor], geo) {
+  const url = urlFor(geo);
+  const xml = await cached(`intel:news:${url}`, RETAIN['datafeeds.refresh'],
+    () => grab(url, {}, { as: 'text', label: name, timeoutMs: 15000 }));
+  return feedItems(xml).slice(0, 30).map((i) => {
+    let title = i.title;
+    // Google News repeats the outlet after the headline as well as in <source>.
+    if (i.source && title.endsWith(` - ${i.source}`)) title = title.slice(0, -(i.source.length + 3));
+    return { title: intelText(title, 200), url: i.url, published: i.published, source: i.source || name, feed: id };
+  }).filter((i) => i.url && i.title);
+}
+
+/**
+ * The video a news channel is live with now, for the Datafeeds screens.
+ *
+ * YouTube's channel embed (embed/live_stream?channel=) shows "This video is
+ * unavailable" while the channel has more than one stream live at once (a
+ * 24/7 news stream plus a hearing, say), so the screens embed the live video
+ * itself. The channel's public /live page names the stream YouTube features;
+ * with a YouTube key, search.list (100 quota units) is the fallback. No video
+ * is an answer too: the screen then falls back to the channel embed.
+ */
+const INTEL_LIVE_TTL_MS = 10 * 60_000;
+async function intelLive({ channel }) {
+  const ch = String(channel || '');
+  if (!/^UC[\w-]{22}$/.test(ch)) throw new UpstreamError(400, 'channel must be a YouTube channel id (UC…)');
+  return cached(`intel:live:${ch}`, INTEL_LIVE_TTL_MS, async () => {
+    let problem = null;
+    try {
+      const html = await grab(`https://www.youtube.com/channel/${ch}/live`, { headers: { 'Accept-Language': 'en' } },
+        { as: 'text', label: 'YouTube', timeoutMs: 12000 });
+      const id = (/<link rel="canonical" href="https:\/\/www\.youtube\.com\/watch\?v=([\w-]{11})"/.exec(html) || [])[1];
+      // A channel that is not live answers /live with its own page, or with
+      // its last stream, which is no longer live.
+      if (id && /"isLive(?:Now)?":true/.test(html)) {
+        const title = intelText(xmlDecode((/<meta name="title" content="([^"]*)"/.exec(html) || [])[1] || ''), 160) || null;
+        return { channel: ch, videoId: id, title, via: 'page' };
+      }
+    } catch (e) { problem = e.message; }
+    if (CFG.youtubeKey) {
+      try {
+        const [id] = await ytLiveSearch({ channelId: ch });
+        if (id) return { channel: ch, videoId: id, title: null, via: 'api' };
+      } catch (e) { problem = problem || e.message; }
+    }
+    return { channel: ch, videoId: null, title: null, via: null, problem };
+  });
+}
+
+async function intelFeeds({ geo }) {
+  const g = String(geo || 'US').toUpperCase();
+  if (!INTEL_GEOS.includes(g)) throw new UpstreamError(400, `geo must be one of ${INTEL_GEOS.join(', ')}`);
+  const [trends, social, ...news] = await Promise.allSettled([
+    googleTrends(g), blueskyTrends(), ...INTEL_NEWS_FEEDS.map((f) => newsFeed(f, g)),
+  ]);
+  const problems = {};
+  const why = (r) => r.reason?.message || String(r.reason);
+  if (trends.status === 'rejected') problems.trends = why(trends);
+  if (social.status === 'rejected') problems.bluesky = why(social);
+  const all = [];
+  news.forEach((r, i) => {
+    if (r.status === 'rejected') problems[INTEL_NEWS_FEEDS[i][0]] = why(r);
+    else all.push(...r.value);
+  });
+  // Newest first, then one copy of each story: the same headline from two
+  // feeds keeps its newest telling.
+  all.sort((a, b) => (Date.parse(b.published || 0) || 0) - (Date.parse(a.published || 0) || 0));
+  const seen = new Set();
+  const headlines = all.filter((h) => {
+    const k = h.title.toLowerCase().replace(/\W+/g, ' ').trim();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  return {
+    geo: g, geos: INTEL_GEOS, checkedAt: new Date().toISOString(),
+    trends: trends.status === 'fulfilled' ? trends.value : [],
+    social: social.status === 'fulfilled' ? social.value : [],
+    headlines: headlines.slice(0, 60),
+    feeds: INTEL_NEWS_FEEDS.map(([id, name]) => ({ id, name })),
+    problems,
   };
 }
 
@@ -5306,6 +6168,686 @@ async function driveBcWebcams(b) {
   }).filter(Boolean);
 }
 
+/* --- Credited camera publishers -------------------------------------- */
+// Publishers whose terms ask for a credit line. Every camera from one of
+// them carries `publisher`, `credit` (the wording the publisher asks for)
+// and `licence` ({ name, url }), set in webcams() from CAM_CREDITS by the
+// record's creditKey, or for an OSIRIS camera by the host its picture comes
+// from. The panel shows all three.
+const CC_BY_4 = { name: 'CC BY 4.0', url: 'https://creativecommons.org/licenses/by/4.0/' };
+const JP_PDL = { name: 'Public Data License 1.0', url: 'https://www.digital.go.jp/resources/open_data/public_data_license_v1.0' };
+const LO_2 = { name: 'Licence Ouverte 2.0', url: 'https://www.data.gouv.fr/pages/legal/licences/etalab-2-0' };
+const mlitBureau = (en, ja, site) => ({
+  publisher: `${en} Regional Development Bureau, MLIT (Japan)`,
+  credit: `出典：国土交通省${ja}地方整備局ホームページ`,
+  licence: JP_PDL, site,
+});
+const CAM_CREDITS = {
+  __proto__: null,
+  digitraffic: { publisher: 'Fintraffic', credit: 'Source: Fintraffic / digitraffic.fi, license CC 4.0 BY',
+    licence: CC_BY_4, site: 'https://www.digitraffic.fi/en/' },
+  drivebc: { publisher: 'British Columbia Ministry of Transportation and Transit (DriveBC)',
+    credit: 'Contains information licensed under the Open Government Licence – British Columbia.',
+    licence: { name: 'Open Government Licence - British Columbia', url: 'https://www2.gov.bc.ca/gov/content/data/policy-standards/open-data/open-government-licence-bc' },
+    site: 'https://www.drivebc.ca/' },
+  hktd: { publisher: 'Transport Department, Hong Kong',
+    credit: 'Source: Transport Department, Government of the Hong Kong Special Administrative Region, through DATA.GOV.HK. The Government of the HKSAR owns the intellectual property rights in this data and in all its copies.',
+    licence: { name: 'DATA.GOV.HK Terms and Conditions', url: 'https://data.gov.hk/en/terms-and-conditions' },
+    site: 'https://data.gov.hk/en-data/dataset/hk-td-tis_2-traffic-snapshot-images' },
+  usgs: { publisher: 'U.S. Geological Survey', credit: 'Credit: U.S. Geological Survey',
+    licence: { name: 'Public domain', url: 'https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits' },
+    site: 'https://apps.usgs.gov/hivis/' },
+  vegvesen: { publisher: 'Statens vegvesen',
+    credit: 'Contains data under the Norwegian licence for Open Government data (NLOD) distributed by Statens vegvesen',
+    licence: { name: 'NLOD 2.0', url: 'https://data.norge.no/nlod/en/2.0' }, site: 'https://dataut.vegvesen.no/dataset/webkamera' },
+  'mlit-chubu': mlitBureau('Chubu', '中部', 'https://www.cbr.mlit.go.jp/'),
+  'mlit-tohoku': mlitBureau('Tohoku', '東北', 'https://www.thr.mlit.go.jp/'),
+  'mlit-kinki': mlitBureau('Kinki', '近畿', 'https://www.kkr.mlit.go.jp/'),
+  'mlit-kanto': mlitBureau('Kanto', '関東', 'https://www.ktr.mlit.go.jp/'),
+  'mlit-hokuriku': mlitBureau('Hokuriku', '北陸', 'https://www.hrr.mlit.go.jp/'),
+  'mlit-chugoku': mlitBureau('Chugoku', '中国', 'https://www.cgr.mlit.go.jp/'),
+  jma: { publisher: 'Japan Meteorological Agency', credit: '出典：気象庁ホームページ', licence: JP_PDL, site: 'https://www.jma.go.jp/' },
+  phenocam: { publisher: 'PhenoCam Network', credit: 'Imagery provided by the PhenoCam Network', licence: CC_BY_4,
+    site: 'https://phenocam.nau.edu/' },
+  vegagerdin: { publisher: 'Icelandic Road and Coastal Administration (Vegagerðin)',
+    credit: 'Icelandic Road and Coastal Administration (IRCA), road camera images, obtained live, CC BY 4.0',
+    licence: CC_BY_4, site: 'https://www.vegagerdin.is/' },
+  wra: { publisher: 'Water Resources Agency, Taiwan',
+    credit: '經濟部水利署, river monitoring camera images. 此開放資料依政府資料開放授權條款 (Open Government Data License) 進行公眾釋出，使用者於遵守本條款各項規定之前提下，得利用之。',
+    licence: { name: 'Open Government Data License 1.0', url: 'https://data.gov.tw/license' }, site: 'https://www.wra.gov.tw/' },
+  madrid: { publisher: 'Ayuntamiento de Madrid', credit: 'Origen de los datos: Ayuntamiento de Madrid', licence: CC_BY_4,
+    site: 'https://datos.madrid.es/dataset/202088-0-trafico-camaras' },
+  toronto: { publisher: 'City of Toronto', credit: 'Contains information licensed under the Open Government Licence – Toronto.',
+    licence: { name: 'Open Government Licence - Toronto', url: 'https://open.toronto.ca/open-data-licence/' },
+    site: 'https://open.toronto.ca/dataset/traffic-cameras/' },
+  sct: { publisher: 'Servei Català de Trànsit', credit: 'Font: Servei Català de Trànsit, Generalitat de Catalunya',
+    licence: { name: 'Avís legal', url: 'https://web.gencat.cat/ca/avis-legal' }, site: 'https://transit.gencat.cat/' },
+  tenerife: { publisher: 'Cabildo Insular de Tenerife',
+    credit: 'Fuente: Cabildo Insular de Tenerife, Centro de Información de Carreteras',
+    licence: { name: 'Aviso legal', url: 'https://www.tenerife.es/aviso-legal' }, site: 'https://cic.tenerife.es/' },
+  vitoria: { publisher: 'Ayuntamiento de Vitoria-Gasteiz', credit: 'Fuente de los datos: Ayuntamiento de Vitoria-Gasteiz',
+    licence: CC_BY_4, site: 'https://www.vitoria-gasteiz.org/j34-01w/catalogo/camaras_de_trafico_en_tiempo_real' },
+  gipuzkoa: { publisher: 'Diputación Foral de Gipuzkoa', credit: 'Origen: www.gipuzkoa.eus',
+    licence: { name: 'CC BY-SA 4.0', url: 'https://creativecommons.org/licenses/by-sa/4.0/' }, site: 'https://www.gipuzkoa.eus/' },
+  aemet: { publisher: 'AEMET', credit: '© AEMET. Información elaborada por la Agencia Estatal de Meteorología',
+    licence: { name: 'Nota legal', url: 'https://izana.aemet.es/nota-legal/' }, site: 'https://izana.aemet.es/' },
+  lyon: { publisher: 'Métropole de Lyon', credit: 'Source : Métropole de Lyon, caméras web Criter, données en temps réel',
+    licence: LO_2, site: 'https://data.grandlyon.com/portail/fr/jeux-de-donnees/cameras-web-criter-metropole-lyon/' },
+  loireatl: { publisher: 'Département de Loire-Atlantique',
+    credit: 'Source : Département de Loire-Atlantique, webcams du pont de Saint-Nazaire, données en temps réel',
+    licence: LO_2, site: 'https://data.loire-atlantique.fr/' },
+  geonet: { publisher: 'GeoNet (New Zealand)',
+    credit: 'We acknowledge the New Zealand GeoNet programme and its sponsors NHC, Earth Sciences NZ, LINZ, NEMA and MBIE for providing images.',
+    licence: { name: 'CC BY 3.0 NZ', url: 'https://creativecommons.org/licenses/by/3.0/nz/' }, site: 'https://www.geonet.org.nz/' },
+  lta: { publisher: 'Land Transport Authority, Singapore',
+    credit: 'Contains information from Traffic Images, accessed live from the Land Transport Authority through data.gov.sg, which is made available under the terms of the Singapore Open Data Licence version 1.0',
+    licence: { name: 'Singapore Open Data Licence', url: 'https://data.gov.sg/open-data-licence' }, site: 'https://data.gov.sg/' },
+};
+
+// Sources whose every camera has the same publisher.
+const CREDIT_BY_SOURCE = { __proto__: null, digitraffic: 'digitraffic', drivebc: 'drivebc' };
+// OSIRIS cameras from a credited publisher, known by where the picture or
+// its page lives.
+const OSIRIS_CREDIT_HOSTS = [
+  ['tdcctv.data.one.gov.hk', 'hktd'], ['vegagerdin.is', 'vegagerdin'], ['informo.madrid.es', 'madrid'],
+  ['opendata.toronto.ca', 'toronto'], ['grandlyon.com', 'lyon'], ['images.data.gov.sg', 'lta'], ['lta.gov.sg', 'lta'],
+];
+
+/** The CAM_CREDITS key that a camera record falls under, or null. */
+function creditKeyOf(c) {
+  if (c.creditKey && CAM_CREDITS[c.creditKey]) return c.creditKey;
+  if (CREDIT_BY_SOURCE[c.source]) return CREDIT_BY_SOURCE[c.source];
+  if (c.source !== 'agency') return null;
+  if (/^\/cams\/frame\?(.*&)?kind=singapore(&|$)/.test(c.image || '')) return 'lta';
+  for (const u of [c.image, c.mjpeg, c.video, c.hls, c.link]) {
+    if (typeof u !== 'string' || !/^https?:/.test(u)) continue;
+    const hit = OSIRIS_CREDIT_HOSTS.find(([h]) => hostIn(u, [h]));
+    if (hit) return hit[1];
+  }
+  return null;
+}
+
+/** The record with its publisher's credit and licence, when it has one. */
+function withCredit(c) {
+  const k = creditKeyOf(c);
+  if (!k) return c;
+  const cr = CAM_CREDITS[k];
+  return { ...c, publisher: cr.publisher, credit: cr.credit, licence: cr.licence, publisherSite: cr.site };
+}
+
+/* --- USGS HIVIS: streamgage cameras ---------------------------------- */
+// The National Imagery Management System lists every camera, keyless (a key
+// only raises the rate limit), and keeps each one's newest frame at a fixed
+// address, so the list can be held while the picture stays live.
+const USGS_AREAS = [[17.5, -179.9, 71.6, -64.5], [13.2, 144.5, 13.8, 145.1]];
+const USGS_NIMS = 'https://api.waterdata.usgs.gov/nims/v0/cameras';
+const USGS_STALE_MS = 30 * 86400e3;
+
+function normaliseUsgs(c, now = Date.now()) {
+  if (!c || c.hideCam === true) return null;
+  const lat = Number(c.lat);
+  const lon = Number(c.lng);
+  const id = String(c.camId || '');
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || !/^[\w.-]{1,120}$/.test(id)) return null;
+  const at = Date.parse(c.newestImageDT || '');
+  if (Number.isFinite(at) && now - at > USGS_STALE_MS) return null;
+  const dir = safeUrl(c.smallDir, { httpsOnly: true });
+  if (!dir || !dir.endsWith('/')) return null;
+  return {
+    source: 'usgs',
+    creditKey: 'usgs',
+    id: `usgs:${id}`,
+    title: clip(String(c.camName || id), 160),
+    lat, lon,
+    place: c.stateAbrv ? `${c.stateAbrv}, USA` : 'USA',
+    category: 'Streamgage camera',
+    status: Number.isFinite(at) && now - at < 86400e3 ? 'active' : 'no new picture today',
+    updated: Number.isFinite(at) ? new Date(at).toISOString() : null,
+    image: `${dir}${encodeURIComponent(id)}_newest.jpg`,
+    embed: null,
+    link: `https://apps.usgs.gov/hivis/camera/${encodeURIComponent(id)}`,
+  };
+}
+
+async function usgsWebcams(b) {
+  if (!USGS_AREAS.some((a) => boxTouches(b, a))) return [];
+  const list = await cachedPersistent('cams:usgs:v1', RETAIN['cameras.agency'], async () => {
+    const url = new URL(USGS_NIMS);
+    url.searchParams.set('enabled', 'true');
+    url.searchParams.set('returnFields', 'camId,camName,lat,lng,stateAbrv,newestImageDT,hideCam,smallDir');
+    const raw = await grab(url, { headers: { Accept: 'application/json' } }, { label: 'USGS HIVIS', timeoutMs: 30000 });
+    return (Array.isArray(raw) ? raw : []).map((c) => normaliseUsgs(c)).filter(Boolean);
+  });
+  return list.filter((c) => inBox(b, c.lat, c.lon));
+}
+
+/* --- GeoNet: New Zealand volcano cameras ----------------------------- */
+// Eleven cameras, each with a fixed "latest" picture. Their positions are
+// the mounts in GeoNet's own network metadata (github.com/GeoNet/delta,
+// network/mounts.csv), so nothing is fetched to place them.
+const GEONET_CAMS = [
+  ['raoulisland', 'Rangitāhua/Raoul Island', -29.267332, -177.907235],
+  ['tekaha', 'Whakaari/White Island from Te Kaha', -37.748423, 177.692166],
+  ['whakatane', 'Whakaari/White Island from Whakatāne', -37.956903, 177.000764],
+  ['tongariro', 'Tongariro from North', -38.974900, 175.694835],
+  ['tongarirotemaaricrater', 'Tongariro Te Maari Crater', -39.094442, 175.641204],
+  ['ruapehunorth', 'Ruapehu from North', -39.167320, 175.480550],
+  ['ngauruhoe', 'Ngauruhoe from West', -39.167320, 175.480600],
+  ['ruapehueast', 'Ruapehu from East', -39.296420, 175.766300],
+  ['ngauruhoetongariro', 'Ngauruhoe & Tongariro from South East', -39.296420, 175.766350],
+  ['ruapehusouth', 'Ruapehu from South', -39.384608, 175.470410],
+  ['taranaki', 'Taranaki Maunga from New Plymouth', -39.062428, 174.073384],
+];
+
+async function geonetWebcams(b) {
+  return GEONET_CAMS.filter(([, , lat, lon]) => inBox(b, lat, lon)).map(([slug, title, lat, lon]) => ({
+    source: 'geonet',
+    creditKey: 'geonet',
+    id: `geonet:${slug}`,
+    title,
+    lat, lon,
+    place: 'New Zealand',
+    category: 'Volcano camera',
+    status: 'listed',
+    updated: null,
+    image: `https://images.geonet.org.nz/volcano/cameras/latest/${slug}.jpg`,
+    embed: null,
+    link: `https://www.geonet.org.nz/volcano/cameras/${slug}`,
+  }));
+}
+
+/* --- PhenoCam Network ------------------------------------------------- */
+// Vegetation cameras worldwide, one list for the whole network. Only those
+// marked active that sent a picture in the last week are kept; each has a
+// fixed "latest" picture.
+const PHENOCAM_API = 'https://phenocam.nau.edu/api/cameras/?format=json&limit=2000';
+const PHENOCAM_FRESH_MS = 7 * 86400e3;
+
+function normalisePhenocam(c, now = Date.now()) {
+  const site = String(c?.Sitename || '');
+  const lat = Number(c?.Lat);
+  const lon = Number(c?.Lon);
+  if (!/^[\w-]{1,80}$/.test(site) || !Number.isFinite(lat) || !Number.isFinite(lon) || c.active !== true) return null;
+  const last = Date.parse(c.date_last || '');
+  if (!Number.isFinite(last) || now - last > PHENOCAM_FRESH_MS) return null;
+  const m = c.sitemetadata || {};
+  return {
+    source: 'phenocam',
+    creditKey: 'phenocam',
+    id: `phenocam:${site}`,
+    title: clip(String(m.site_description || site), 160),
+    lat, lon,
+    place: null,
+    category: 'Phenology camera',
+    description: m.camera_orientation ? `Facing ${clip(String(m.camera_orientation), 20)}` : null,
+    status: 'active',
+    updated: c.date_last,
+    image: `https://phenocam.nau.edu/data/latest/${site}.jpg`,
+    embed: null,
+    link: `https://phenocam.nau.edu/webcam/sites/${site}/`,
+  };
+}
+
+async function phenocamWebcams(b) {
+  const list = await cachedPersistent('cams:phenocam:v1', RETAIN['cameras.agency'], async () => {
+    const out = [];
+    let next = PHENOCAM_API;
+    // The API names its next page with plain http; the same page over https.
+    for (let page = 0; next && page < 5; page++) {
+      const u = new URL(next);
+      if (u.hostname !== 'phenocam.nau.edu') break;
+      u.protocol = 'https:';
+      const raw = await grab(u, { headers: { Accept: 'application/json' } }, { label: 'PhenoCam', timeoutMs: 30000 });
+      for (const c of raw?.results || []) { const n = normalisePhenocam(c); if (n) out.push(n); }
+      next = typeof raw?.next === 'string' ? raw.next : null;
+    }
+    return out;
+  });
+  return list.filter((c) => inBox(b, c.lat, c.lon));
+}
+
+/* --- Statens vegvesen: Norway's road cameras ------------------------- */
+// The DATEX webcam publication needs a registration; the same cameras are
+// open through Statens vegvesen's OGC map service as a WFS layer.
+const VEGVESEN_AREA = [57.8, 4.0, 71.5, 31.5];
+const VEGVESEN_WFS = 'https://ogckart-sn1.atlas.vegvesen.no/wfs?service=wfs&version=2.0.0&request=GetFeature'
+  + '&typeNames=datex_3_1:CctvSimple&outputFormat=application/json&srsName=EPSG:4326';
+
+function normaliseVegvesen(f) {
+  const p = f?.properties || {};
+  const [lon, lat] = f?.geometry?.coordinates || [];
+  const id = String(p.cameraId || '');
+  const image = safeUrl(p.stillImageUrl, { httpsOnly: true });
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || !/^[\w-]{1,40}$/.test(id) || !image) return null;
+  const ok = p['status.stillImageAvailability'] === 'videoOrImagesAvailable';
+  return {
+    source: 'vegvesen',
+    creditKey: 'vegvesen',
+    id: `vegvesen:${id}`,
+    title: clip(String(p.description || id), 160),
+    lat, lon,
+    place: 'Norway',
+    category: p.roadNumber ? `Road ${clip(String(p.roadNumber), 20)}` : 'Road camera',
+    description: p.orientationDescription ? `Towards ${clip(String(p.orientationDescription), 80)}` : null,
+    status: ok ? 'active' : 'camera fault',
+    updated: p.lastUpdateTime || null,
+    image,
+    embed: null,
+    link: 'https://www.vegvesen.no/trafikk/',
+  };
+}
+
+async function vegvesenWebcams(b) {
+  if (!boxTouches(b, VEGVESEN_AREA)) return [];
+  const list = await cachedPersistent('cams:vegvesen:v1', RETAIN['cameras.agency'], async () => {
+    const raw = await grab(VEGVESEN_WFS, { headers: { Accept: 'application/json' } }, { label: 'Statens vegvesen', timeoutMs: 30000 });
+    return (raw?.features || []).map(normaliseVegvesen).filter(Boolean);
+  });
+  return list.filter((c) => inBox(b, c.lat, c.lon));
+}
+
+/* --- MLIT river cameras (川の防災情報, river.go.jp) -------------------- */
+// MLIT's river portal lists the river cameras of every regional development
+// bureau and of the prefectures and cities that share theirs. A national
+// office has a five-digit owner code starting 2; ofcCd names its bureau.
+// Those of the six bureaus whose credit is set get it; the rest are shown
+// under the owner the portal names. OSIRIS reads the same portal without
+// the owner, so its copy is left out (OSIRIS_COVERED_HOSTS).
+const RIVER_AREA = [20, 122, 46, 154];
+const RIVER_BASE = 'https://www.river.go.jp/kawabou/file/files';
+const RIVER_PICTURE = /^https:\/\/cam\.river\.go\.jp\/cam\/now\/[\w-]+\.jpg$/;
+const RIVER_BUREAUS = { __proto__: null, 82: 'mlit-tohoku', 83: 'mlit-kanto', 84: 'mlit-hokuriku', 85: 'mlit-chubu', 86: 'mlit-kinki', 87: 'mlit-chugoku' };
+const tidyJa = (s) => String(s ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+
+function normaliseRiverCam(row, town) {
+  const id = row?.scamId;
+  const { lat, lon } = row ?? {};
+  const pic = row?.currProvUrl || row?.currentUrl || '';
+  if (!Number.isInteger(id) || !Number.isFinite(lat) || !Number.isFinite(lon) || !RIVER_PICTURE.test(pic)) return null;
+  const national = Number.isInteger(row.ownCd) && row.ownCd >= 20000 && row.ownCd < 30000;
+  const place = tidyJa(row.name);
+  const river = tidyJa(row.rvrNm);
+  const owner = tidyJa(row.ownName) || null;
+  return {
+    source: 'mlitriver',
+    creditKey: national ? RIVER_BUREAUS[row.ofcCd] || null : null,
+    id: `mlit:${id}`,
+    title: clip((river && !place.includes(river) ? `${river} ${place}` : place) || river || 'River camera', 160),
+    lat, lon,
+    place: town || 'Japan',
+    category: owner ? clip(owner, 80) : 'River camera',
+    status: 'listed',
+    updated: null,
+    image: pic,
+    embed: null,
+    link: 'https://www.river.go.jp/',
+  };
+}
+
+async function riverCatalogue() {
+  return cachedPersistent('cams:mlitriver:v1', RETAIN['cameras.agency'], async () => {
+    const get = (path) => grab(`${RIVER_BASE}/${path}`, { headers: { Accept: 'application/json' } }, { label: 'river.go.jp', timeoutMs: 20000 });
+    const [prefs, towns] = await Promise.all([get('map/pref/prefarea.json'), get('map/twn/twnarea.json').catch(() => null)]);
+    const areas = (prefs?.prefs || []).map((p) => p.prefCd).filter(Number.isInteger);
+    if (!areas.length) throw new UpstreamError(502, 'river.go.jp listed no areas');
+    const townNames = new Map();
+    for (const t of towns?.towns || []) if (t.twnCd != null && t.twnNm) townNames.set(t.twnCd, tidyJa(t.twnNm));
+    const byId = new Map();
+    let next = 0;
+    let failed = 0;
+    const worker = async () => {
+      while (next < areas.length) {
+        const area = areas[next++];
+        try {
+          const file = await get(`obslist/twninfo/obs/scam/${area}.json`);
+          for (const t of file?.prefTwn || []) {
+            for (const row of [...(t.cctv || []), ...(t.scam || [])]) {
+              const cam = normaliseRiverCam(row, townNames.get(t.twnCd));
+              if (cam && !byId.has(cam.id)) byId.set(cam.id, cam);
+            }
+          }
+        } catch { failed++; }
+      }
+    };
+    await Promise.all(Array.from({ length: 8 }, worker));
+    if (!byId.size) throw new UpstreamError(502, `river.go.jp returned no cameras (${failed} areas failed)`);
+    return [...byId.values()];
+  });
+}
+
+async function mlitRiverWebcams(b) {
+  if (!boxTouches(b, RIVER_AREA)) return [];
+  return (await riverCatalogue()).filter((c) => inBox(b, c.lat, c.lon));
+}
+
+/* --- JMA volcano cameras ---------------------------------------------- */
+// The camera map's own GeoJSON gives every camera and its position. Each
+// picture is a new file named for when it was taken, so /cams/frame reads
+// the camera's page for the newest one and redirects there.
+const JMA_AREA = [20, 122, 46, 154];
+const JMA_BASE = 'https://www.data.jma.go.jp/vois/data/obs';
+
+async function jmaWebcams(b) {
+  if (!boxTouches(b, JMA_AREA)) return [];
+  const list = await cachedPersistent('cams:jma:v1', RETAIN['cameras.directories'], async () => {
+    const raw = await grab(`${JMA_BASE}/volcam/param/geojson/camicon.geojson`, {}, { label: 'JMA', timeoutMs: 20000 });
+    return (raw?.features || []).map((f) => {
+      const code = String(f?.properties?.code || '');
+      const [lon, lat] = f?.geometry?.coordinates || [];
+      if (!/^\d{3,6}$/.test(code) || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+      return {
+        source: 'jma',
+        creditKey: 'jma',
+        id: `jma:${code}`,
+        title: clip(tidyJa(f.properties.name) || `Camera ${code}`, 160),
+        lat, lon,
+        place: 'Japan',
+        category: 'Volcano monitoring camera',
+        status: 'listed',
+        updated: null,
+        image: `/cams/frame?kind=jma&id=${code}`,
+        embed: null,
+        link: `${JMA_BASE}/volcam/volcam.php?VC=${code}`,
+      };
+    }).filter(Boolean);
+  });
+  return list.filter((c) => inBox(b, c.lat, c.lon));
+}
+
+/** The newest picture named on a JMA camera page, or null. */
+function jmaNewestPicture(html) {
+  let best = null;
+  for (const m of String(html).matchAll(/camera\/(\w{1,40})\/(\d{14})\.jpg/g)) {
+    if (!best || m[2] > best[2]) best = m;
+  }
+  return best ? `${JMA_BASE}/camera/${best[1]}/${best[2]}.jpg` : null;
+}
+
+/* --- Water Resources Agency, Taiwan ----------------------------------- */
+// The agency's open-data API, as documented on data.gov.tw (dataset 36687).
+// Its servers refuse many networks outside Taiwan, which then shows as this
+// source's problem. Only https pictures are kept: the page cannot show http.
+const WRA_AREA = [21.8, 119.3, 25.4, 122.1];
+const WRA_API = 'https://opendata.wra.gov.tw/api/v2/f71b74eb-cbe5-42c6-8be5-7500450e7db0?format=JSON';
+const wraPick = (o, ...keys) => { for (const k of keys) if (o?.[k] != null && o[k] !== '') return o[k]; return null; };
+
+function normaliseWra(r) {
+  const lat = Number(wraPick(r, 'latitude_4326', 'Latitude_4326', 'latitude'));
+  const lon = Number(wraPick(r, 'longitude_4326', 'Longitude_4326', 'longitude'));
+  const id = String(wraPick(r, 'cameraid', 'CameraID', 'cameraId') ?? '');
+  const image = safeUrl(wraPick(r, 'imageurl', 'ImageURL', 'imageUrl'), { httpsOnly: true });
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || !id || id.length > 60 || !image) return null;
+  const station = wraPick(r, 'videosurveillancestationname', 'VideoSurveillanceStationName');
+  const name = wraPick(r, 'cameraname', 'CameraName');
+  return {
+    source: 'wra',
+    creditKey: 'wra',
+    id: `wra:${id}`,
+    title: clip(String([station, name].filter(Boolean).join(' ') || id), 160),
+    lat, lon,
+    place: clip(String(wraPick(r, 'countiesandcitieswherethemonitoringpointsarelocated', 'administrativedistrictwherethemonitoringpointislocated') || 'Taiwan'), 80),
+    category: wraPick(r, 'basinname', 'BasinName') ? `River camera, ${clip(String(wraPick(r, 'basinname', 'BasinName')), 40)}` : 'River camera',
+    status: wraPick(r, 'status', 'Status') != null ? clip(String(wraPick(r, 'status', 'Status')), 40) : 'listed',
+    updated: null,
+    image,
+    embed: null,
+    link: 'https://www.wra.gov.tw/',
+  };
+}
+
+async function wraWebcams(b) {
+  if (!boxTouches(b, WRA_AREA)) return [];
+  const list = await cachedPersistent('cams:wra:v1', RETAIN['cameras.agency'], async () => {
+    const raw = await grab(WRA_API, { headers: { Accept: 'application/json' } }, { label: 'Taiwan WRA', timeoutMs: 30000 });
+    const rows = Array.isArray(raw) ? raw : (raw?.data || raw?.result || raw?.records || raw?.value || []);
+    return (Array.isArray(rows) ? rows : []).map(normaliseWra).filter(Boolean);
+  });
+  return list.filter((c) => inBox(b, c.lat, c.lon));
+}
+
+/* --- Servei Català de Trànsit ----------------------------------------- */
+// The traffic map's own WFS. It also carries Barcelona's, Andorra's and
+// Terrassa's cameras, which are theirs to license: only SCT's are kept.
+const SCT_AREA = [40.5, 0.15, 42.9, 3.35];
+const SCT_WFS = 'https://mct.gencat.cat/sct-gis/wfs?service=WFS&version=1.0.0&request=GetFeature&maxFeatures=3000'
+  + '&outputFormat=json&srsName=EPSG:4326&typeName=cite:mct2_v_cameres_data';
+
+function normaliseSct(f) {
+  const p = f?.properties || {};
+  const [lon, lat] = f?.geometry?.coordinates || [];
+  if (p.font !== 'SCT' || !Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isInteger(p.id_camera)) return null;
+  let image = null;
+  try {
+    const u = new URL(String(p.url || ''), 'https://mct.gencat.cat/x/');
+    if (u.hostname === 'mct.gencat.cat') { u.protocol = 'https:'; image = u.href; }
+  } catch { /* not a URL */ }
+  if (!image) return null;
+  const road = p.codi_carretera ? clip(String(p.codi_carretera), 20) : null;
+  return {
+    source: 'sct',
+    creditKey: 'sct',
+    id: `sct:${p.id_camera}`,
+    title: clip([road, p.nom_municipi].filter(Boolean).join(' – ') || `Camera ${p.id_camera}`, 160),
+    lat, lon,
+    place: 'Catalonia',
+    category: road ? `${road}${p.pk != null ? `, km ${p.pk}` : ''}` : 'Road camera',
+    status: 'listed',
+    updated: null,
+    image,
+    embed: null,
+    link: 'https://mct.gencat.cat/',
+  };
+}
+
+async function sctWebcams(b) {
+  if (!boxTouches(b, SCT_AREA)) return [];
+  const list = await cachedPersistent('cams:sct:v1', RETAIN['cameras.agency'], async () => {
+    const raw = await grab(SCT_WFS, {}, { label: 'Servei Català de Trànsit', timeoutMs: 30000 });
+    return (raw?.features || []).map(normaliseSct).filter(Boolean);
+  });
+  return list.filter((c) => inBox(b, c.lat, c.lon));
+}
+
+/* --- Cabildo de Tenerife: road cameras -------------------------------- */
+// The road information centre's map asks this for the camera layer. It
+// answers in ISO-8859-1, so the bytes are read as such before parsing.
+const TENERIFE_AREA = [27.95, -17.0, 28.65, -16.05];
+const TENERIFE_CAMS = 'https://cic.tenerife.es/e-Traffic3/DataServer?ele=equ&type=1'
+  + '&li=-17.0&ld=-16.0&ln=28.7&ls=27.9&zoom=12&adm=N&mapId=1&lang=es';
+
+function normaliseTenerife(c) {
+  const lat = Number(c?.realLat);
+  const lon = Number(c?.realLon);
+  const file = /data\/(camara-\d{1,10}-\d{1,10}\.jpg)/.exec(String(c?.paramsHtml || ''))?.[1];
+  if (c?.enabled !== true || !Number.isFinite(lat) || !Number.isFinite(lon) || !file) return null;
+  return {
+    source: 'tenerife',
+    creditKey: 'tenerife',
+    id: `tenerife:${file.slice(7, -4)}`,
+    title: clip(String(c.title || c.alia || 'Road camera').replace(/<[^>]*>/g, '').trim(), 160),
+    lat, lon,
+    place: 'Tenerife',
+    category: 'Road camera',
+    status: 'active',
+    updated: null,
+    image: `https://cic.tenerife.es/e-Traffic3/data/${file}`,
+    embed: null,
+    link: 'https://cic.tenerife.es/web3/index.html',
+  };
+}
+
+async function tenerifeWebcams(b) {
+  if (!boxTouches(b, TENERIFE_AREA)) return [];
+  const list = await cachedPersistent('cams:tenerife:v1', RETAIN['cameras.agency'], async () => {
+    const buf = await grab(TENERIFE_CAMS, {}, { as: 'buffer', label: 'Cabildo de Tenerife', timeoutMs: 30000 });
+    let raw;
+    try { raw = JSON.parse(buf.toString('latin1')); } catch { throw new UpstreamError(502, 'Cabildo de Tenerife returned malformed JSON'); }
+    return (Array.isArray(raw) ? raw : []).map(normaliseTenerife).filter(Boolean);
+  });
+  return list.filter((c) => inBox(b, c.lat, c.lon));
+}
+
+/* --- Ayuntamiento de Vitoria-Gasteiz ---------------------------------- */
+// The city's documented camera service: the list as GeoJSON, each picture
+// from the same service. Names come as "Spanish#Basque".
+const VITORIA_AREA = [42.78, -2.78, 42.92, -2.58];
+const VITORIA_LIST = 'https://www.vitoria-gasteiz.org/c11-01w/cameras?action=list&format=GEOJSON';
+
+function normaliseVitoria(f) {
+  const p = f?.properties || {};
+  const [lon, lat] = f?.geometry?.coordinates || [];
+  const id = String(f?.id || '');
+  const image = safeUrl(p.imagen, { httpsOnly: true });
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || !/^[\w-]{1,40}$/.test(id) || !image || !hostIn(image, ['vitoria-gasteiz.org'])) return null;
+  const [es, eu] = String(p.nombre || id).split('#');
+  return {
+    source: 'vitoria',
+    creditKey: 'vitoria',
+    id: `vitoria:${id}`,
+    title: clip(es.trim() || id, 160),
+    lat, lon,
+    place: 'Vitoria-Gasteiz',
+    category: 'Traffic camera',
+    description: eu ? clip(eu.trim(), 160) : null,
+    status: p.commStatusCode === 'Conectado' ? 'active' : clip(String(p.commStatusCode || 'unknown'), 40),
+    updated: null,
+    image,
+    embed: null,
+    link: 'https://www.vitoria-gasteiz.org/j34-01w/catalogo/camaras_de_trafico_en_tiempo_real',
+  };
+}
+
+async function vitoriaWebcams(b) {
+  if (!boxTouches(b, VITORIA_AREA)) return [];
+  const list = await cachedPersistent('cams:vitoria:v1', RETAIN['cameras.agency'], async () => {
+    const raw = await grab(VITORIA_LIST, {}, { label: 'Vitoria-Gasteiz', timeoutMs: 30000 });
+    return (raw?.features || []).map(normaliseVitoria).filter(Boolean);
+  });
+  return list.filter((c) => inBox(b, c.lat, c.lon));
+}
+
+/* --- Diputación Foral de Gipuzkoa ------------------------------------- */
+// The province publishes no camera list: its river-gauge cameras play in
+// an https player and its beach cameras are HLS streams, each on a page of
+// its own. Their positions are the place each is named for, looked up once
+// in OpenStreetMap, so they are marked approximate.
+const GIPUZKOA_RIVERS = [
+  ['oiartzun', 'Oiartzun', 43.30273, -1.86091], ['lasarte', 'Lasarte', 43.26846, -2.01938],
+  ['erenozu', 'Ereñozu', 43.24333, -1.94036], ['aizarnazabal', 'Aizarnazabal', 43.25579, -2.23630],
+  ['altzola', 'Altzola', 43.23587, -2.39952], ['leitzaran', 'Leitzaran', 43.21537, -2.02189],
+  ['belauntza', 'Belauntza', 43.13503, -2.05034], ['araxes', 'Araxes', 43.11201, -2.07227],
+  ['alegia', 'Alegia', 43.10044, -2.09836], ['aitzu', 'Aitzu', 43.15035, -1.99640],
+  ['sanprudentzio', 'San Prudentzio', 43.08221, -2.44728], ['onati', 'Oñati', 43.03285, -2.41371],
+  ['ibaieder', 'Ibaieder', 43.18110, -2.26255], ['agauntza', 'Agauntza', 43.00067, -2.17829],
+  ['amundarain', 'Amundarain', 43.04923, -2.16059], ['estanda', 'Estanda', 43.05262, -2.22492],
+];
+const GIPUZKOA_BEACHES = [
+  ['hondarribia', 'hondarribia', 'Hondarribia beach', 43.38007, -1.79629],
+  ['zurriola', 'zurriola', 'Zurriola beach, Donostia', 43.32675, -1.97289],
+  ['kontxa', 'kontxa', 'La Concha beach, Donostia', 43.31770, -1.98637],
+  ['ondarreta', 'ondarreta', 'Ondarreta beach, Donostia', 43.31692, -2.00285],
+  ['orio', 'orio', 'Antilla beach, Orio', 43.28693, -2.12654],
+  ['zarautz', 'zarautz', 'Zarautz beach', 43.29000, -2.16089],
+  ['malkorbe', 'getaria', 'Malkorbe beach, Getaria', 43.30266, -2.20263],
+  ['deba', 'deba', 'Deba beach', 43.29809, -2.35290],
+  ['mutriku-kaia', 'mutrikukaia', 'Mutriku harbour beach', 43.30699, -2.38248],
+  ['saturraran', 'saturraran', 'Saturraran beach, Mutriku', 43.32165, -2.41094],
+];
+const GIPUZKOA_AREA = [42.9, -2.62, 43.42, -1.72];
+
+function gipuzkoaCameras() {
+  const base = { source: 'gipuzkoa', creditKey: 'gipuzkoa', place: 'Gipuzkoa', status: 'listed', updated: null,
+    image: null, embed: null, hls: null, placement: 'listed' };
+  return [
+    ...GIPUZKOA_RIVERS.map(([slug, name, lat, lon]) => ({ ...base,
+      id: `gipuzkoa:river:${slug}`, title: `${name} river gauge`, lat, lon, category: 'River gauge camera',
+      embed: `https://iariosweb.streamingipcam.com/player.html?stream=${slug}`,
+      link: `https://www.gipuzkoa.eus/eu/web/obrahidraulikoak/${slug}` })),
+    ...GIPUZKOA_BEACHES.map(([page, stream, title, lat, lon]) => ({ ...base,
+      id: `gipuzkoa:beach:${page}`, title, lat, lon, category: 'Beach camera',
+      hls: `https://58f14c0895a20.streamlock.net/camaramar/GIP_${stream}_169.stream/playlist.m3u8`,
+      link: `https://www.gipuzkoa.eus/eu/web/hondartzak/web-kamerak/${page}` })),
+  ];
+}
+
+async function gipuzkoaWebcams(b) {
+  if (!boxTouches(b, GIPUZKOA_AREA)) return [];
+  return gipuzkoaCameras().filter((c) => inBox(b, c.lat, c.lon));
+}
+
+/* --- AEMET: Izaña Atmospheric Research Centre ------------------------- */
+// The observatory's sky and horizon cameras, at fixed addresses. All stand
+// at the observatory; each marker is set a few tens of metres toward the
+// way its camera looks, so every one can be picked on the map.
+const IZANA = [28.3094, -16.4993];
+const IZANA_CAMS = [
+  ['sona_dia.jpg', 'All-sky camera (day, 07–19 UTC)', 0, 0],
+  ['sona_noche.jpg', 'All-sky camera (night, 19–05 UTC)', 0.0002, 0],
+  ['oromask1.png', 'Looking northwest', 0.0003, -0.0003],
+  ['mascaraguimar.png', 'Looking southeast', -0.0003, 0.0003],
+  ['anaga.jpg', 'Looking north', 0.0004, 0],
+  ['mascarasouth.png', 'Looking south', -0.0004, 0],
+  ['north.jpg', 'Looking northeast', 0.0003, 0.0003],
+];
+
+async function aemetWebcams(b) {
+  return IZANA_CAMS.map(([file, view, dLat, dLon]) => ({
+    source: 'aemet',
+    creditKey: 'aemet',
+    id: `aemet:izana:${file.replace(/\.\w+$/, '')}`,
+    title: `Izaña Observatory – ${view}`,
+    lat: IZANA[0] + dLat, lon: IZANA[1] + dLon,
+    place: 'Tenerife',
+    category: 'Atmospheric observatory camera',
+    description: 'Markers are spread a few metres from the observatory so each can be picked.',
+    status: 'listed',
+    updated: null,
+    image: `https://izana.aemet.es/wp-content/rtime/camaras/${file}`,
+    embed: null,
+    link: 'https://izana.aemet.es/webcams-real/',
+  })).filter((c) => inBox(b, c.lat, c.lon));
+}
+
+/* --- Département de Loire-Atlantique ---------------------------------- */
+// The Saint-Nazaire bridge and the Loire ferries. The open-data portal
+// gives each picture a new address whenever it is replaced, so
+// /cams/frame looks up the current one by file name.
+const LOIREATL_DATASET = 'https://data.loire-atlantique.fr/api/explore/v2.1/catalog/datasets'
+  + '/224400028_webcams-du-pont-de-saint-nazaire-et-des-bacs-de-loire-rt';
+const LOIREATL_CAMS = [
+  ['psn.jpg', 'Pont de Saint-Nazaire', 47.28305, -2.16884],
+  ['indre1.jpg', 'Bac de Loire, Indre (view 1)', 47.19774, -1.67378],
+  ['indre2.jpg', 'Bac de Loire, Indre (view 2)', 47.19794, -1.67358],
+  ['coueron1.jpg', 'Bac de Loire, Couëron (view 1)', 47.20600, -1.75163],
+  ['coueron2.jpg', 'Bac de Loire, Couëron (view 2)', 47.20620, -1.75143],
+];
+
+async function loireAtlWebcams(b) {
+  return LOIREATL_CAMS.filter(([, , lat, lon]) => inBox(b, lat, lon)).map(([file, title, lat, lon]) => ({
+    source: 'loireatl',
+    creditKey: 'loireatl',
+    id: `loireatl:${file.replace(/\.jpg$/, '')}`,
+    title,
+    lat, lon,
+    place: 'Loire-Atlantique',
+    category: file === 'psn.jpg' ? 'Bridge camera' : 'Ferry camera',
+    status: 'listed',
+    updated: null,
+    image: `/cams/frame?kind=loireatl&id=${file.replace(/\.jpg$/, '')}`,
+    embed: null,
+    link: `${LOIREATL_DATASET.replace('/api/explore/v2.1/catalog/datasets/', '/explore/dataset/')}/`,
+  }));
+}
+
+/** The current address of a Loire-Atlantique picture, by file name. */
+async function loireAtlFrameUrl(name) {
+  const raw = await cachedPersistent('cams:loireatl:files', 60_000, () =>
+    grab(`${LOIREATL_DATASET}/records?limit=100`, {}, { label: 'Loire-Atlantique', timeoutMs: 15000 }));
+  const hit = (raw?.results || []).find((r) => r?.file?.filename === `${name}.jpg`);
+  const to = safeUrl(hit?.file?.url, { httpsOnly: true });
+  return to && hostIn(to, ['data.loire-atlantique.fr']) ? to : null;
+}
+
 /* --- OSIRIS camera catalogue ----------------------------------------- */
 // OSIRIS (MIT, github.com/simplifaisoul/osiris) keeps about a hundred
 // adapters, one per road agency or camera publisher worldwide, and maps a
@@ -5331,7 +6873,9 @@ function useOsirisCatalogue(m) { osirisCctv = m; }
 // cameras this layer already draws from the operator directly.
 const OSIRIS_REFERER_HOSTS = ['stream.inmoves.nl', 'voyage.aprr.fr', 'etraffic.dgt.es', 'skylinewebcams.com'];
 const OSIRIS_COVERED_HOSTS = ['jamcams.tfl.gov.uk', 'cwwp2.dot.ca.gov', 'drivebc.ca', 'webcams.nyctmc.org',
-  'weathercam.digitraffic.fi', 'cameras.alertcalifornia.org', 'windy.com'];
+  'weathercam.digitraffic.fi', 'cameras.alertcalifornia.org', 'windy.com',
+  // Read here with the owner and credit that OSIRIS's copy drops.
+  'cam.river.go.jp', 'vitoria-gasteiz.org'];
 const hostIn = (u, list) => {
   try { const h = new URL(u).hostname.toLowerCase(); return list.some((x) => h === x || h.endsWith(`.${x}`)); } catch { return false; }
 };
@@ -5502,6 +7046,28 @@ async function serveCamFrame(req, res, url) {
     res.writeHead(status, { ...SECURITY_HEADERS, 'Content-Type': type, 'Cache-Control': status === 200 ? 'public, max-age=20' : 'no-store' });
     res.end(body);
   };
+  // JMA and Loire-Atlantique rename each new picture: send the browser to
+  // the current one, looked up at most once a minute per camera.
+  if (kind === 'jma' || kind === 'loireatl') {
+    const id = q.get('id') || '';
+    if (!(kind === 'jma' ? /^\d{3,6}$/ : /^(psn|indre[12]|coueron[12])$/).test(id)) { send(400, 'bad id'); return; }
+    const k = `${kind}:${id}`;
+    let to = camFrameCache.get(k)?.until > Date.now() ? camFrameCache.get(k).to : null;
+    try {
+      if (!to) {
+        to = kind === 'jma'
+          ? jmaNewestPicture((await grab(`${JMA_BASE}/volcam/volcam.php?VC=${id}`, {}, { as: 'buffer', label: 'JMA', timeoutMs: 10000 })).toString('latin1'))
+          : await loireAtlFrameUrl(id);
+        to = safeUrl(to, { httpsOnly: true });
+        if (to) camFrameCache.set(k, { to, until: Date.now() + 60_000 });
+        if (camFrameCache.size > 500) camFrameCache.delete(camFrameCache.keys().next().value);
+      }
+    } catch { send(502, 'camera unavailable'); return; }
+    if (!to) { send(404, 'no current picture'); return; }
+    res.writeHead(302, { ...SECURITY_HEADERS, Location: to, 'Cache-Control': 'public, max-age=30' });
+    res.end();
+    return;
+  }
   if (!osirisCctv) { send(404, 'not available'); return; }
   const key = `${kind}:${q.get('district') || ''}:${q.get('id') || q.get('sid') || ''}`;
   const hit = camFrameCache.get(key);
@@ -5841,6 +7407,11 @@ async function webcams({ bbox }) {
     ['ytlive', ytLiveWebcams],
     ['caltrans', caltransWebcams], ['tfl', tflWebcams],
     ['digitraffic', digitrafficWebcams], ['drivebc', driveBcWebcams],
+    ['usgs', usgsWebcams], ['geonet', geonetWebcams], ['phenocam', phenocamWebcams],
+    ['vegvesen', vegvesenWebcams], ['mlitriver', mlitRiverWebcams], ['jma', jmaWebcams],
+    ['wra', wraWebcams], ['sct', sctWebcams], ['tenerife', tenerifeWebcams],
+    ['vitoria', vitoriaWebcams], ['gipuzkoa', gipuzkoaWebcams], ['aemet', aemetWebcams],
+    ['loireatl', loireAtlWebcams],
     ['agency', osirisWebcams],
   ];
   const results = await Promise.allSettled(named.map(([, fn]) => fn(b)));
@@ -5853,7 +7424,7 @@ async function webcams({ bbox }) {
     const name = named[i][0];
     if (r.status === 'fulfilled') {
       bySource[name] = r.value.length;
-      cams.push(...r.value);
+      cams.push(...r.value.map(withCredit));
       if (r.value.truncated) truncated.push(name);
     } else problems[name] = r.reason?.message || String(r.reason);
   });
@@ -7139,7 +8710,11 @@ const SECURITY_HEADERS = {
 //    http://localhost that means http:// tile URLs, which an https-only
 //    policy blocks tile by tile, leaving a bare blue globe. Only Bing's tile
 //    hosts are allowed over http.
-//  - frame-src stays https: because webcam players come from whatever host a
+//  - frame-src allows http: as well as https: for the intel panel's custom
+//    screens, which can show a page on the local network (a dashboard, a
+//    camera, a router) as readily as a public one. Every frame the app makes
+//    is sandboxed and cross-origin; the app refuses to frame its own origin.
+//    It stays open to any host because webcam players come from whatever host a
 //    camera directory names. Those frames are cross-origin and sandboxed
 //    (see WebcamLayer.enrich), so they cannot reach this page.
 const BING_TILES_HTTP = 'http://*.tiles.virtualearth.net';
@@ -7162,7 +8737,7 @@ const CSP = [
   `img-src 'self' data: blob: https: ${BING_TILES_HTTP}`,
   "media-src 'self' blob: https:",
   `connect-src 'self' data: blob: https: ${BING_TILES_HTTP}`,
-  'frame-src https:',
+  'frame-src https: http:',
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'self'",
@@ -8290,6 +9865,8 @@ const ROUTES = {
       alertcalifornia: 'open (wildfire PTZ cameras)',
       caltrans: 'open (California highway cameras)', tfl: 'open (London JamCams)',
       digitraffic: 'open (Finland road weather cameras)', drivebc: 'open (British Columbia highway cameras)',
+      creditedCameras: 'open (USGS HIVIS, GeoNet, PhenoCam, Statens vegvesen, MLIT river cameras, JMA volcano cameras, '
+        + 'Taiwan WRA, Servei Català de Trànsit, Cabildo de Tenerife, Vitoria-Gasteiz, Gipuzkoa, AEMET Izaña, Loire-Atlantique)',
       agencyCameras: osirisCctv ? `open (OSIRIS catalogue ${String(osirisCctv.OSIRIS_COMMIT).slice(0, 7)}, ${Object.keys(osirisCctv.regionFetchers).length} regions)` : 'not vendored',
       youtube: CFG.youtubeKey ? 'configured' : 'missing YOUTUBE_API_KEY',
       youtubeLive: CFG.youtubeKey
@@ -8361,11 +9938,16 @@ const ROUTES = {
     streetViewKey: streetViewKey(),
     // Only whether labels can be drawn; the CARTO key itself stays here.
     cartoLabels: !!CFG.cartoKey,
+    // How the server sizes a Shodan search, so the browser judges what it
+    // already holds by the same rules.
+    shodanView: { maxDeg: SHODAN_MAX_DEG, minPieceDeg: SHODAN_MIN_PIECE_DEG, sampleMinShare: SHODAN_SAMPLE_MIN_SHARE },
     // Tile hosts the browser should fetch through the disk cache.
     tileCache: { hosts: tileCacheHosts(), ports: tilePortsLive },
     // How long the browser should treat a view as already fetched, per
     // layer, so it does not re-ask the server about what it still holds.
     retention: {
+      // How often the Datafeeds panel refreshes itself.
+      intel: RETAIN['datafeeds.refresh'],
       shodan: RETAIN['shodan.hosts'],
       overpass: RETAIN['overpass.infrastructure'],
       alpr: RETAIN['overpass.alpr'],
@@ -8381,7 +9963,11 @@ const ROUTES = {
   }),
   // A free-form query (q=) is accepted only by POST — see apiAllowed().
   '/api/shodan': (q) => shodanSearch({ bbox: q.get('bbox'), preset: q.get('preset'), custom: q.get('q') }),
-  '/api/shodan/credits': () => shodanCredits(),
+  // The account's credits, and how much of today's allowance is left.
+  '/api/shodan/credits': async () => ({
+    ...(await shodanCredits()),
+    daily: { limit: SHODAN_DAILY_LIMIT, spent: shodanSpentToday() },
+  }),
   '/api/shodan/host': (q) => shodanHost({ ip: q.get('ip') }),
   '/api/flights': (q) => flights({ bbox: q.get('bbox') }),
   '/api/satellites': (q) => satellites({ group: q.get('group'), limit: q.get('limit') }),
@@ -8410,6 +9996,9 @@ const ROUTES = {
   '/api/iot': (q) => iotSensors({ bbox: q.get('bbox'), includeIndoor: q.get('indoor') === '1' }),
   '/api/enrich': (q) => enrich({ ip: q.get('ip') }),
   '/api/signals': (q) => signals({ bbox: q.get('bbox') }),
+  '/api/intel/status': () => intelStatus(),
+  '/api/intel/feeds': (q) => intelFeeds({ geo: q.get('geo') }),
+  '/api/intel/live': (q) => intelLive({ channel: q.get('channel') }),
   '/api/traffic': (q) => traffic({ bbox: q.get('bbox') }),
   '/api/imagery': (q) => imagery({ layer: q.get('layer'), date: q.get('date') }),
   '/api/flush': async () => {
@@ -9179,7 +10768,7 @@ module.exports = {
   reqCtx, wantsFresh, isCached, peekCached, overpassCellsOf, overpassBackoffMs, overpassLimits, nearestFirst,
   parse511, loadDotEnv, clip, htmlText, refusalReason, UpstreamError, grab, USER_AGENT,
   parseBbox, clamp, bboxCenter, bboxRadiusKm, snapFixed, viewCell, VIEW_CELL_DEG, VIEW_MAX_DEG,
-  boxContains, shodanIndex, findBoughtShodanBox, rememberShodanBox, serviceCategory, SHODAN_PRESETS, SHODAN_CELL_DEG,
+  boxContains, shodanIndex, heldShodanBoxes, rememberShodanBox, subtractBoxes, shodanView, serviceCategory, SHODAN_PRESETS, SHODAN_MAX_DEG, SHODAN_MIN_PIECE_DEG, SHODAN_DAILY_LIMIT, shodanSpend,
   SHODAN_PAGES, shodanHost, shodanAreaCount, shodanAnswerComplete, summariseShodanHost, topCategory,
   waybackTiming,
   shodanGate, shodanGrab,
@@ -9188,7 +10777,10 @@ module.exports = {
   WINDY_MAX_CALLS, normaliseWindy,
   looksLikeCamera, placeFromTitle, titlePlaces, confidentPlace, parseList, ytLiveShown, nominatimGate,
   osirisUrl, normaliseOsiris, useOsirisCatalogue, camFrameCache, youtubeIdOf,
+  CAM_CREDITS, creditKeyOf, withCredit, normaliseUsgs, normalisePhenocam, normaliseVegvesen, normaliseRiverCam,
+  jmaNewestPicture, normaliseWra, normaliseSct, normaliseTenerife, normaliseVitoria, gipuzkoaCameras,
   normaliseMeshtastic, normaliseMeshcore,
+  feedItems, xmlDecode, statuspageRecord, INTEL_IGNORE, iodaEvents, iodaDashboardUrl, intelTime, intelRecent, INTEL_MAX_AGE_MS, INTEL_STATUSPAGES, INTEL_GEOS, INTEL_NEWS_FEEDS,
   EVENT_SOURCES, EVENT_DEFAULTS, parseWkt, capPolygon, notamNo, dropDuplicateQuakes,
   METEOALARM_COUNTRIES,
   SAT_GROUPS, fetchTle, readCachedTle, writeCachedTle, tleCachePath,
