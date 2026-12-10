@@ -121,7 +121,19 @@ e2e('layers and the detail panel', () => {
       assert.ok(Date.now() - movedAt >= 2000, 'waited the configured delay before querying');
       await waitForLayer(page, 'shodan');
       assert.ok(searches() > before, 'queried once the camera had settled');
-      assert.equal(await page.evaluate(() => WV.layers.shodan.lookupsPaused), false, 'lookups resumed');
+      // Cesium's Scene raises its own moveStart/moveEnd for a camera change it
+      // sees on a later frame, and on a slow machine that can land after the
+      // load and pause the lookups again until its settle pass resumes them.
+      // Wait for that rather than reading the flag at one instant.
+      await page.waitForFunction(() => WV.layers.shodan.lookupsPaused === false, { timeout: 8000 })
+        .catch(async (e) => {
+          const dbg = await page.evaluate(() => ({
+            paused: WV.layers.shodan.lookupsPaused, settleUntil: WV.layers.shodan.settleUntil ?? null,
+            status: WV.layers.shodan.status, bbox: WV.currentBbox(),
+            covered: WV.currentBbox() ? WV.layers.shodan.isCovered(WV.currentBbox()) : null,
+          }));
+          throw new Error('lookups did not resume: ' + JSON.stringify(dbg) + ' ' + e.message);
+        });
 
       // Back inside ground already held: no countdown, no request.
       const held = searches();

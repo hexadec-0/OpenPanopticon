@@ -284,6 +284,10 @@ e2e('intel panel', () => {
       await off.page.waitForSelector('#intel .intel-svc.st-major', { timeout: 30_000 });
       const n = stack.server.mock.callsTo('www.githubstatus.com').length;
       assert.equal(n, 1);
+      // The panel slides in over 280 ms; on a slow machine the rows can arrive
+      // first, leaving the button still off-screen and unclickable.
+      await off.page.waitForFunction(() => Math.round(document.querySelector('#intel').getBoundingClientRect().left) === 0,
+        { timeout: 5000 });
       await off.page.click('#intel [data-act="refresh"]');
       await off.page.waitForFunction(() => !WV.intel._statusBusy && !WV.intel._feedsBusy, { timeout: 30_000 });
       assert.equal(stack.server.mock.callsTo('www.githubstatus.com').length, n + 1, 'past the server cache');
